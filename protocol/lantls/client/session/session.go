@@ -1,0 +1,1232 @@
+package session
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/sagernet/sing-box/protocol/lantls/client/config"
+	"github.com/sagernet/sing-box/protocol/lantls/client/cryptox"
+	"github.com/sagernet/sing-box/protocol/lantls/client/protocol"
+	"github.com/sagernet/sing-box/protocol/lantls/client/transport"
+)
+
+const (
+	maxPrivateKeyFileSize = 16 * 1024
+	maxPublicKeyFileSize  = 16 * 1024
+)
+
+var (
+	ErrUnknownDevice       = errors.New("unknown device")
+	ErrDeviceDisabled      = errors.New("device disabled")
+	ErrAuthentication      = errors.New("authentication failed")
+	ErrSessionLimitReached = errors.New("maximum session count reached")
+	ErrInvalidPrivateKey   = errors.New("invalid Ed25519 private key")
+	ErrInvalidPublicKey    = errors.New("invalid Ed25519 public key")
+	ErrServerClosed        = errors.New("server is closed")
+)
+
+// Server represents the Lantls server.
+type Server struct {
+	cfg       *config.ServerConfig
+	tlsConfig *tls.Config
+
+	masterSecret []byte
+
+	deviceKeys map[byte]ed25519.PublicKey
+
+	nonceCache *cryptox.NonceCache
+
+	streamHandler IncomingStreamHandler
+
+	sessionSlots chan struct{}
+
+	mu     sync.RWMutex
+	closed bool
+
+	closeOnce sync.Once
+}
+
+// Client represents the Lantls client.
+type Client struct {
+	cfg       *config.ClientConfig
+	tlsConfig *tls.Config
+
+	masterSecret []byte
+	privateKey   ed25519.PrivateKey
+
+	// dialFunc, when set, originates the raw TCP connection
+	// instead of a plain net.Dialer (used when embedded in
+	// another stack such as sing-box).
+	dialFunc transport.DialFunc
+
+	// paddingScheme optionally overrides the default padding
+	// scheme (v0.4 syntax). Empty means the protocol default.
+	paddingScheme string
+
+	pool *SessionPool
+
+	mu        sync.Mutex
+	runCancel context.CancelFunc
+	closed    bool
+
+	closeOnce sync.Once
+}
+
+// loadPrivateKey loads an Ed25519 private key from PKCS#8 PEM.
+func loadPrivateKey(path string) (ed25519.PrivateKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"read device private key: %w",
+			err,
+		)
+	}
+
+	if len(data) > maxPrivateKeyFileSize {
+		clear(data)
+
+		return nil, errors.New(
+			"device private key file exceeds maximum size",
+		)
+	}
+
+	defer clear(data)
+
+	block, rest := pem.Decode(data)
+	if block == nil {
+		return nil, ErrInvalidPrivateKey
+	}
+
+	if block.Type != "PRIVATE KEY" {
+		return nil, ErrInvalidPrivateKey
+	}
+
+	for _, b := range rest {
+		if b != ' ' && b != '\t' &&
+			b != '\r' && b != '\n' {
+			return nil, ErrInvalidPrivateKey
+		}
+	}
+
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"parse PKCS#8 private key: %w",
+			err,
+		)
+	}
+
+	privateKey, ok := parsed.(ed25519.PrivateKey)
+	if !ok {
+		return nil, ErrInvalidPrivateKey
+	}
+
+	if len(privateKey) != ed25519.PrivateKeySize {
+		return nil, ErrInvalidPrivateKey
+	}
+
+	return append(ed25519.PrivateKey(nil), privateKey...), nil
+
+}
+
+// loadPublicKey loads an Ed25519 public key from PKIX PEM.
+func loadPublicKey(path string) (ed25519.PublicKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"read device public key: %w",
+			err,
+		)
+	}
+
+	if len(data) > maxPublicKeyFileSize {
+		clear(data)
+
+		return nil, errors.New(
+			"device public key file exceeds maximum size",
+		)
+	}
+
+	defer clear(data)
+
+	block, rest := pem.Decode(data)
+	if block == nil {
+		return nil, ErrInvalidPublicKey
+	}
+
+	if block.Type != "PUBLIC KEY" {
+		return nil, ErrInvalidPublicKey
+	}
+
+	for _, b := range rest {
+		if b != ' ' && b != '\t' &&
+			b != '\r' && b != '\n' {
+			return nil, ErrInvalidPublicKey
+		}
+	}
+
+	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"parse PKIX public key: %w",
+			err,
+		)
+	}
+
+	publicKey, ok := parsed.(ed25519.PublicKey)
+	if !ok {
+		return nil, ErrInvalidPublicKey
+	}
+
+	if len(publicKey) != ed25519.PublicKeySize {
+		return nil, ErrInvalidPublicKey
+	}
+
+	return append(ed25519.PublicKey(nil), publicKey...), nil
+}
+
+// NewServer creates and initializes a server instance.
+func NewServer(
+	cfg *config.ServerConfig,
+	tlsConfig *tls.Config,
+) (*Server, error) {
+	if cfg == nil {
+		return nil, errors.New("server configuration cannot be nil")
+	}
+
+	if tlsConfig == nil {
+		return nil, errors.New("TLS configuration cannot be nil")
+	}
+
+	masterSecret, err := cryptox.LoadMasterSecret(
+		cfg.MasterSecretFile,
+	)
+
+	if err != nil {
+		return nil, fmt.Errorf(
+			"load deployment master secret: %w",
+			err,
+		)
+	}
+
+	deviceKeys := make(
+		map[byte]ed25519.PublicKey,
+		len(cfg.Devices),
+	)
+
+	for _, device := range cfg.Devices {
+		if !device.Enabled {
+			continue
+		}
+
+		publicKey, err := loadPublicKey(
+			device.PublicKeyFile,
+		)
+		if err != nil {
+			clear(masterSecret)
+
+			return nil, fmt.Errorf(
+				"load public key for device %d: %w",
+				device.ID,
+				err,
+			)
+		}
+
+		deviceKeys[byte(device.ID)] = publicKey
+	}
+
+	if len(deviceKeys) == 0 {
+		clear(masterSecret)
+
+		return nil, errors.New(
+
+			"no enabled devices configured",
+		)
+	}
+
+	nonceCache, err := cryptox.NewNonceCache(
+		cryptox.DefaultNonceCacheCapacity,
+		2*time.Minute,
+	)
+	if err != nil {
+		clear(masterSecret)
+
+		return nil, fmt.Errorf(
+			"initialize nonce cache: %w",
+			err,
+		)
+	}
+
+	tlsClone, err := transport.CloneTLSConfig(tlsConfig)
+	if err != nil {
+		clear(masterSecret)
+
+		return nil, fmt.Errorf(
+			"clone TLS configuration: %w",
+			err,
+		)
+	}
+
+	return &Server{
+		cfg:          cfg,
+		tlsConfig:    tlsClone,
+		masterSecret: masterSecret,
+		deviceKeys:   deviceKeys,
+		nonceCache:   nonceCache,
+		sessionSlots: make(
+			chan struct{},
+			cfg.Protocol.MaxSessions,
+		),
+	}, nil
+}
+
+// Serve starts the TLS server.
+func (s *Server) Serve(
+	ctx context.Context,
+	listener net.Listener,
+) error {
+	if s == nil {
+		return errors.New("server is nil")
+	}
+
+	if ctx == nil {
+		return errors.New("server context cannot be nil")
+	}
+
+	if listener == nil {
+		return errors.New("server listener cannot be nil")
+	}
+
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+
+	if closed {
+		_ = listener.Close()
+		return ErrServerClosed
+	}
+
+	handshakeTimeout := time.Duration(
+		s.cfg.Network.HandshakeTimeoutSeconds,
+	) * time.Second
+
+	tlsListener, err := transport.NewTLSListener(
+		listener,
+		s.tlsConfig,
+		handshakeTimeout,
+	)
+	if err != nil {
+		_ = listener.Close()
+
+		return fmt.Errorf(
+			"create TLS listener: %w",
+			err,
+		)
+	}
+
+	return transport.ServeTLS(
+		ctx,
+		tlsListener,
+		func(ctx context.Context, conn *tls.Conn) {
+			s.handleConnection(ctx, conn)
+		},
+	)
+}
+
+// handleConnection authenticates one established TLS connection.
+func (s *Server) handleConnection(
+	ctx context.Context,
+	conn *tls.Conn,
+) {
+	if conn == nil {
+		return
+	}
+
+	defer conn.Close()
+
+	select {
+	case s.sessionSlots <- struct{}{}:
+		defer func() {
+			<-s.sessionSlots
+		}()
+	default:
+		// The server is at its configured capacity.
+		// No application-level response is sent.
+		return
+	}
+
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+
+	if closed {
+		return
+	}
+
+	timeout := time.Duration(
+		s.cfg.Network.HandshakeTimeoutSeconds,
+	) * time.Second
+
+	if timeout > 0 {
+		if err := conn.SetDeadline(
+			time.Now().Add(timeout),
+		); err != nil {
+			return
+		}
+	}
+
+	buffered, authErr := s.authenticateConnection(conn)
+
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return
+	}
+
+	if authErr != nil {
+		// Authentication failed. Send nothing of our own: relay
+		// the connection to the real-site fallback backend so
+		// the peer observes only genuine website behavior
+		// (design v0.4 sections 2 and 3).
+		s.runFallback(ctx, conn, buffered)
+
+		return
+	}
+
+	if err := runServerSession(
+		ctx,
+		s,
+		conn,
+	); err != nil {
+		return
+	}
+}
+
+// SetStreamHandler installs the handler for incoming TCP streams.
+// It must be called before Serve.
+func (s *Server) SetStreamHandler(
+	handler IncomingStreamHandler,
+) {
+	if s == nil {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.streamHandler = handler
+}
+
+// authenticateConnection reads and validates the fixed-size
+// authentication block.
+//
+// It returns the raw bytes consumed from the connection so the
+// caller can replay them to the fallback backend when
+// authentication fails.
+func (s *Server) authenticateConnection(
+	conn *tls.Conn,
+) ([]byte, error) {
+	if conn == nil {
+		return nil, errors.New("TLS connection is nil")
+	}
+
+	exporter, err := transport.Exporter(conn)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"obtain TLS exporter: %w",
+			err,
+		)
+	}
+
+	defer clear(exporter)
+
+	magic, err := cryptox.DeriveWireMagic(s.masterSecret)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"derive wire magic: %w",
+			err,
+		)
+	}
+
+	authData := make(
+		[]byte,
+		cryptox.AuthBlockSize,
+	)
+
+	// Fast path for fallback traffic: peek at the two magic
+	// bytes first. Genuine web traffic (an HTTP request, a TLS
+	// ClientHello, ...) essentially never starts with the
+	// deployment's derived magic, so it can be handed to the
+	// fallback backend immediately instead of waiting for a
+	// full auth block that will never arrive. A real client's
+	// auth block also arrives in a single flight, so the peek
+	// costs it nothing.
+	n, err := io.ReadFull(conn, authData[:2])
+
+	buffered := authData[:n]
+
+	if err != nil {
+		return buffered, fmt.Errorf(
+			"read authentication block: %w",
+			err,
+		)
+	}
+
+	if err := cryptox.ValidateWireMagic(buffered, magic); err != nil {
+		return buffered, err
+	}
+
+	n, err = io.ReadFull(conn, authData[2:])
+
+	buffered = authData[:2+n]
+
+	if err != nil {
+		return buffered, fmt.Errorf(
+			"read authentication block: %w",
+			err,
+		)
+	}
+
+	block, err := cryptox.ParseAuthBlock(authData, magic)
+	if err != nil {
+		return buffered, fmt.Errorf(
+			"parse authentication block: %w",
+			err,
+		)
+	}
+
+	publicKey, exists := s.deviceKeys[block.DeviceID]
+	if !exists {
+		return buffered, ErrUnknownDevice
+	}
+
+	if err := cryptox.VerifyAuthBlock(
+		block,
+		publicKey,
+		exporter,
+		time.Now(),
+		cryptox.DefaultAuthWindow,
+	); err != nil {
+		return buffered, fmt.Errorf(
+			"%w: %v",
+			ErrAuthentication,
+			err,
+		)
+	}
+
+	// Record the nonce only after the signature is verified.
+	// This prevents invalid signatures from consuming cache entries.
+	if err := s.nonceCache.CheckAndStore(
+		block.DeviceID,
+		block.Nonce,
+		time.Now(),
+	); err != nil {
+		return buffered, fmt.Errorf(
+			"nonce validation: %w",
+			err,
+		)
+	}
+
+	return buffered, nil
+}
+
+// runFallback relays an unauthenticated connection to the real-site
+// backend (design v0.4 sections 2 and 3).
+//
+// No protocol bytes are generated by us: any bytes already read from
+// the client are replayed to the backend first, and the two
+// directions are then piped transparently. The peer observes a
+// genuine website served over the valid TLS session it established.
+func (s *Server) runFallback(
+	ctx context.Context,
+	conn *tls.Conn,
+	buffered []byte,
+) {
+	if !s.cfg.Fallback.Enabled {
+		return
+	}
+
+	address := s.cfg.Fallback.Address
+	if address == "" {
+		address = config.DefaultFallbackAddress
+	}
+
+	dialTimeout := time.Duration(
+		s.cfg.Network.DialTimeoutSeconds,
+	) * time.Second
+
+	if dialTimeout <= 0 {
+		dialTimeout = 10 * time.Second
+	}
+
+	dialer := &net.Dialer{
+		Timeout: dialTimeout,
+	}
+
+	rawBackend, err := dialer.DialContext(ctx, "tcp", address)
+	if err != nil {
+		return
+	}
+
+	serverName := conn.ConnectionState().ServerName
+
+	backendTLS := &tls.Config{
+		ServerName: serverName,
+		MinVersion: tls.VersionTLS12,
+	}
+
+	if serverName == "" {
+		// The peer sent no SNI, so the loopback hop to our own
+		// site backend cannot be name-verified. The peer-facing
+		// side remains a fully verified wildcard-cert session.
+		backendTLS.InsecureSkipVerify = true
+	}
+
+	backend := tls.Client(rawBackend, backendTLS)
+
+	if err := backend.HandshakeContext(ctx); err != nil {
+		rawBackend.Close()
+
+		return
+	}
+
+	defer backend.Close()
+
+	if len(buffered) > 0 {
+		if _, err := backend.Write(buffered); err != nil {
+			return
+		}
+	}
+
+	done := make(chan struct{}, 2)
+
+	go func() {
+		_, _ = io.Copy(backend, conn)
+		done <- struct{}{}
+	}()
+
+	go func() {
+		_, _ = io.Copy(conn, backend)
+		done <- struct{}{}
+	}()
+
+	<-done
+}
+
+// runServerSession runs one authenticated server-side session:
+// Settings negotiation first, then the multiplexed session until
+// it ends.
+func runServerSession(
+	ctx context.Context,
+	s *Server,
+	conn *tls.Conn,
+) error {
+	codec, err := protocol.DeriveCommandCodec(s.masterSecret)
+	if err != nil {
+		return fmt.Errorf(
+			"derive command codec: %w",
+			err,
+		)
+	}
+
+	maxFrame := s.cfg.Protocol.MaxFrameSize
+	if maxFrame <= 0 {
+		maxFrame = protocol.DefaultMaxFrameSize
+	}
+
+	// Settings negotiation happens before the session takes over
+	// the connection (design v0.4 section 5).
+	frame, err := codec.ReadFrame(conn, maxFrame)
+	if err != nil {
+		return fmt.Errorf(
+			"read client settings: %w",
+			err,
+		)
+	}
+
+	clientSettings, err := ParseClientSettingsFrame(frame)
+	if err != nil {
+		return fmt.Errorf(
+			"parse client settings: %w",
+			err,
+		)
+	}
+
+	configured := ServerSettings{
+		IdleTimeoutSeconds: uint32(
+			s.cfg.Session.IdleTimeoutSeconds,
+		),
+		MaxStreams: uint32(
+			s.cfg.Protocol.MaxStreamsPerSession,
+		),
+		ReuseLimit: uint32(
+			s.cfg.Session.ReuseLimit,
+		),
+	}
+
+	if configured.IdleTimeoutSeconds == 0 {
+		configured.IdleTimeoutSeconds = protocol.DefaultIdleTimeoutSeconds
+	}
+
+	if configured.MaxStreams == 0 {
+		configured.MaxStreams = protocol.DefaultMaxStreams
+	}
+
+	if configured.ReuseLimit == 0 {
+		configured.ReuseLimit = protocol.DefaultReuseLimit
+	}
+
+	negotiated, err := NegotiateServerSettings(
+		configured,
+		clientSettings,
+	)
+	if err != nil {
+		return fmt.Errorf(
+			"negotiate settings: %w",
+			err,
+		)
+	}
+
+	response, err := NewServerSettingsFrame(negotiated)
+	if err != nil {
+		return fmt.Errorf(
+			"build server settings: %w",
+			err,
+		)
+	}
+
+	if err := codec.WriteFrame(conn, response, maxFrame); err != nil {
+		return fmt.Errorf(
+			"write server settings: %w",
+			err,
+		)
+	}
+
+	lifetime := time.Duration(
+		s.cfg.Session.MaxLifetimeSeconds,
+	) * time.Second
+
+	if lifetime <= 0 {
+		lifetime = time.Duration(
+			protocol.DefaultMaxLifetimeSeconds,
+		) * time.Second
+	}
+
+	sess, err := NewSessionWithCodec(
+		conn,
+		codec,
+		maxFrame,
+		int(negotiated.MaxStreams),
+		lifetime,
+		int(negotiated.ReuseLimit),
+	)
+	if err != nil {
+		return fmt.Errorf(
+			"create session: %w",
+			err,
+		)
+	}
+
+	defer sess.Close()
+
+	s.mu.RLock()
+	handler := s.streamHandler
+	s.mu.RUnlock()
+
+	if handler != nil {
+		if err := sess.SetIncomingStreamHandler(handler); err != nil {
+			return fmt.Errorf(
+				"set stream handler: %w",
+				err,
+			)
+		}
+	}
+
+	attachSessionControllers(sess)
+
+	if s.cfg.UDP.Enabled {
+		idle := time.Duration(
+			s.cfg.UDP.IdleTimeoutSeconds,
+		) * time.Second
+
+		if idle <= 0 {
+			idle = time.Minute
+		}
+
+		if mgr, err := NewUDPServerManager(sess, idle); err == nil {
+			sess.AttachUDPManager(mgr)
+
+			defer mgr.Close()
+
+			go udpSweepLoop(sess.ctx, mgr)
+		}
+	}
+
+	select {
+	case <-ctx.Done():
+	case <-sess.Done():
+	}
+
+	return nil
+}
+
+// udpSweepLoop periodically expires idle UDP associations.
+func udpSweepLoop(ctx context.Context, m *UDPManager) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.SweepIdle()
+		}
+	}
+}
+
+// attachSessionControllers wires the per-session controllers:
+// padding shaping (with update support) and heartbeat keepalive.
+func attachSessionControllers(sess *Session) {
+	attachSessionControllersWithScheme(sess, "")
+}
+
+// attachSessionControllersWithScheme is attachSessionControllers
+// with an optional custom padding scheme (v0.4 syntax). An empty
+// scheme selects the protocol default.
+func attachSessionControllersWithScheme(sess *Session, rawScheme string) {
+	scheme, schemeErr := DefaultPaddingSchemeConfig()
+
+	if rawScheme != "" {
+		scheme, schemeErr = ParsePaddingScheme(rawScheme)
+	}
+
+	if schemeErr == nil {
+		if state, err := NewPaddingState(scheme); err == nil {
+			sess.SetPaddingState(state)
+
+			if controller, err := NewPaddingUpdateController(
+				state,
+				1,
+			); err == nil {
+				sess.SetPaddingUpdateController(controller)
+			}
+		}
+	}
+
+	hb, err := NewHeartbeatController(
+		DefaultHeartbeatMin,
+		DefaultHeartbeatMax,
+		DefaultHeartbeatTimeout,
+	)
+	if err == nil {
+		sess.SetHeartbeatController(hb)
+
+		go func() {
+			if err := hb.Run(
+				sess.ctx,
+				func(f *protocol.Frame) error {
+					return sess.sendFrame(sess.ctx, f)
+				},
+			); err != nil {
+				_ = sess.Close()
+			}
+		}()
+	}
+}
+
+// Close releases server-side sensitive material.
+//
+// Close should be called only after Serve has stopped and all
+// active sessions have been terminated.
+func (s *Server) Close() error {
+	if s == nil {
+		return nil
+	}
+
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+
+		clear(s.masterSecret)
+		s.masterSecret = nil
+
+		for id, key := range s.deviceKeys {
+			clear(key)
+			delete(s.deviceKeys, id)
+		}
+
+		s.mu.Unlock()
+
+		if s.nonceCache != nil {
+			s.nonceCache.Reset()
+		}
+	})
+
+	return nil
+}
+
+// NewClient creates and initializes a client instance.
+func NewClient(
+	cfg *config.ClientConfig,
+	tlsConfig *tls.Config,
+) (*Client, error) {
+	if cfg == nil {
+		return nil, errors.New("client configuration cannot be nil")
+	}
+
+	if tlsConfig == nil {
+		return nil, errors.New("TLS configuration cannot be nil")
+	}
+
+	masterSecret, err := cryptox.LoadMasterSecret(
+		cfg.MasterSecretFile,
+	)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"load deployment master secret: %w",
+			err,
+		)
+	}
+
+	privateKey, err := loadPrivateKey(
+		cfg.Device.PrivateKeyFile,
+	)
+	if err != nil {
+		clear(masterSecret)
+
+		return nil, fmt.Errorf(
+			"load device private key: %w",
+			err,
+		)
+	}
+
+	client, err := NewClientWithKeys(cfg, tlsConfig, masterSecret, privateKey)
+	if err != nil {
+		clear(masterSecret)
+		clear(privateKey)
+
+		return nil, err
+	}
+
+	return client, nil
+}
+
+// NewClientWithKeys creates a client from in-memory key material
+// instead of files. It takes ownership of masterSecret and
+// privateKey (they are cleared by Close).
+//
+// This is the entry point for embedding the client in another
+// stack (e.g. sing-box) where secrets arrive as configuration
+// values rather than file paths.
+func NewClientWithKeys(
+	cfg *config.ClientConfig,
+	tlsConfig *tls.Config,
+	masterSecret []byte,
+	privateKey ed25519.PrivateKey,
+) (*Client, error) {
+	if cfg == nil {
+		return nil, errors.New("client configuration cannot be nil")
+	}
+
+	if tlsConfig == nil {
+		return nil, errors.New("TLS configuration cannot be nil")
+	}
+
+	if len(masterSecret) == 0 {
+		return nil, errors.New("master secret cannot be empty")
+	}
+
+	if len(privateKey) != ed25519.PrivateKeySize {
+		return nil, ErrInvalidPrivateKey
+	}
+
+	tlsClone, err := transport.CloneTLSConfig(tlsConfig)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"clone TLS configuration: %w",
+			err,
+		)
+	}
+
+	return &Client{
+		cfg:          cfg,
+		tlsConfig:    tlsClone,
+		masterSecret: masterSecret,
+		privateKey:   privateKey,
+	}, nil
+}
+
+// SetDialFunc sets the function used to originate raw TCP
+// connections to the server. It must be called before StartPool.
+func (c *Client) SetDialFunc(dial transport.DialFunc) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.dialFunc = dial
+}
+
+// SetPaddingScheme sets a custom padding scheme (v0.4 syntax)
+// for new sessions. It must be called before StartPool.
+func (c *Client) SetPaddingScheme(scheme string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.paddingScheme = scheme
+}
+
+// Close stops the client and releases sensitive material.
+func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
+
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+
+		c.closed = true
+
+		if c.runCancel != nil {
+			c.runCancel()
+			c.runCancel = nil
+		}
+
+		pool := c.pool
+
+		clear(c.masterSecret)
+		c.masterSecret = nil
+
+		clear(c.privateKey)
+		c.privateKey = nil
+
+		c.mu.Unlock()
+
+		if pool != nil {
+			_ = pool.Close()
+		}
+	})
+
+	return nil
+}
+
+// StartPool creates the client session pool and, when configured,
+// pre-warms the minimum number of authenticated sessions.
+//
+// The returned pool is owned by the Client and is closed by Close.
+func (c *Client) StartPool(
+	ctx context.Context,
+) (*SessionPool, error) {
+	if c == nil {
+		return nil, errors.New("client is nil")
+	}
+
+	if ctx == nil {
+		return nil, errors.New("client context cannot be nil")
+	}
+
+	c.mu.Lock()
+
+	if c.closed {
+		c.mu.Unlock()
+
+		return nil, ErrSessionClosed
+	}
+
+	if c.pool != nil {
+		pool := c.pool
+		c.mu.Unlock()
+
+		return pool, nil
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	c.runCancel = cancel
+
+	c.mu.Unlock()
+
+	codec, err := protocol.DeriveCommandCodec(c.masterSecret)
+	if err != nil {
+		cancel()
+
+		return nil, fmt.Errorf(
+			"derive command codec: %w",
+			err,
+		)
+	}
+
+	maxFrame := protocol.DefaultMaxFrameSize
+
+	factory := func(
+		fctx context.Context,
+	) (*Session, error) {
+		return c.dialSession(fctx, codec, maxFrame)
+	}
+
+	poolCfg := DefaultSessionPoolConfig()
+
+	if c.cfg.SessionPool.MinSessions > 0 {
+		poolCfg.MinWarmSessions = c.cfg.SessionPool.MinSessions
+	}
+
+	if c.cfg.SessionPool.MaxSessions > 0 {
+		poolCfg.MaxSessions = c.cfg.SessionPool.MaxSessions
+	}
+
+	if c.cfg.SessionPool.MaxStreamsPerSession > 0 {
+		poolCfg.MaxStreamsPerSession = c.cfg.SessionPool.MaxStreamsPerSession
+	}
+
+	pool, err := NewSessionPool(runCtx, factory, poolCfg)
+	if err != nil {
+		cancel()
+
+		return nil, fmt.Errorf(
+			"create session pool: %w",
+			err,
+		)
+	}
+
+	c.mu.Lock()
+	c.pool = pool
+	c.mu.Unlock()
+
+	if c.cfg.SessionPool.Prewarm {
+		if err := pool.Warmup(runCtx); err != nil {
+			return nil, fmt.Errorf(
+				"warm up session pool: %w",
+				err,
+			)
+		}
+	}
+
+	return pool, nil
+}
+
+// dialSession performs the complete client-side connection
+// procedure: TLS handshake, authentication, Settings negotiation
+// and session initialization. It is the SessionFactory used by
+// the client pool.
+func (c *Client) dialSession(
+	ctx context.Context,
+	codec *protocol.CommandCodec,
+	maxFrame int,
+) (*Session, error) {
+	dialTimeout := time.Duration(
+		c.cfg.Network.DialTimeoutSeconds,
+	) * time.Second
+
+	if dialTimeout <= 0 {
+		dialTimeout = 10 * time.Second
+	}
+
+	var conn *tls.Conn
+
+	var err error
+
+	if c.dialFunc != nil {
+		conn, err = transport.DialTLSWithDialFunc(
+			ctx,
+			c.cfg.Server,
+			c.tlsConfig,
+			dialTimeout,
+			c.dialFunc,
+		)
+	} else {
+		conn, err = transport.DialTLS(
+			ctx,
+			c.cfg.Server,
+			c.tlsConfig,
+			dialTimeout,
+		)
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf(
+			"dial server: %w",
+			err,
+		)
+	}
+
+	if err := c.authenticateTLS(conn); err != nil {
+		conn.Close()
+
+		return nil, err
+	}
+
+	settingsFrame, err := NewClientSettingsFrame(
+		ClientSettings{
+			ClientName: "lantls-client",
+			MaxVersion: protocol.ProtocolVersion,
+		},
+	)
+	if err != nil {
+		conn.Close()
+
+		return nil, fmt.Errorf(
+			"build client settings: %w",
+			err,
+		)
+	}
+
+	if err := codec.WriteFrame(conn, settingsFrame, maxFrame); err != nil {
+		conn.Close()
+
+		return nil, fmt.Errorf(
+			"write client settings: %w",
+			err,
+		)
+	}
+
+	response, err := codec.ReadFrame(conn, maxFrame)
+	if err != nil {
+		conn.Close()
+
+		return nil, fmt.Errorf(
+			"read server settings: %w",
+			err,
+		)
+	}
+
+	serverSettings, err := ParseServerSettingsFrame(response)
+	if err != nil {
+		conn.Close()
+
+		return nil, fmt.Errorf(
+			"parse server settings: %w",
+			err,
+		)
+	}
+
+	lifetime := time.Duration(
+		protocol.DefaultMaxLifetimeSeconds,
+	) * time.Second
+
+	sess, err := NewSessionWithCodec(
+		conn,
+		codec,
+		maxFrame,
+		int(serverSettings.MaxStreams),
+		lifetime,
+		int(serverSettings.ReuseLimit),
+	)
+	if err != nil {
+		conn.Close()
+
+		return nil, fmt.Errorf(
+			"create session: %w",
+			err,
+		)
+	}
+
+	attachSessionControllersWithScheme(sess, c.paddingScheme)
+
+	return sess, nil
+}
