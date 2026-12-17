@@ -22,6 +22,7 @@ const (
 	TypeSSH                = "ssh"
 	TypeShadowTLS          = "shadowtls"
 	TypeAnyTLS             = "anytls"
+	TypeLanTLS             = "lantls"
 	TypeShadowsocksR       = "shadowsocksr"
 	TypeVLESS              = "vless"
 	TypeTUIC               = "tuic"
@@ -111,6 +112,8 @@ func ProxyDisplayName(proxyType string) string {
 		return "IKEv2 Client"
 	case TypeIKEv2Server:
 		return "IKEv2 Server"
+	case TypeLanTLS:
+		return "LanTLS"
 	case TypeOpenConnect:
 		return "OpenConnect"
 	case TypeOpenVPNClient:
