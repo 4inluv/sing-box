@@ -179,6 +179,11 @@ func newUDPManager(
 		),
 	}
 
+	// Route incoming CmdUDP frames for this session to this
+	// manager. Without this, responses are silently dropped by
+	// the session frame dispatcher.
+	session.AttachUDPManager(manager)
+
 	return manager, nil
 
 }
