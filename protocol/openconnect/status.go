@@ -52,15 +52,27 @@ func (e *Endpoint) OpenConnectStatus() adapter.OpenConnectStatus {
 			if cacheFile != nil {
 				cacheID = cacheFile.CacheID()
 			}
-			challenge.Browser = &adapter.OpenConnectBrowserRequest{
-				URL:                 authChallenge.Browser.URL,
-				FinalURL:            authChallenge.Browser.FinalURL,
-				CookieNames:         slices.Clone(authChallenge.Browser.CookieNames),
-				EarlyCookieNames:    slices.Clone(authChallenge.Browser.EarlyCookieNames),
-				HeaderNames:         slices.Clone(authChallenge.Browser.HeaderNames),
-				CallbackURLPrefixes: slices.Clone(authChallenge.Browser.CallbackURLPrefixes),
-				CacheID:             cacheID,
+			// sing-openconnect restructured BrowserRequest into nested
+			// Callback/Cookies/Headers structs; map them onto the flat
+			// adapter type this core version exposes.
+			browser := authChallenge.Browser
+			browserRequest := &adapter.OpenConnectBrowserRequest{
+				URL:     browser.URL,
+				CacheID: cacheID,
 			}
+			if browser.Cookies != nil {
+				browserRequest.FinalURL = browser.Cookies.FinalURL
+				browserRequest.CookieNames = slices.Clone(browser.Cookies.Names)
+				browserRequest.EarlyCookieNames = slices.Clone(browser.Cookies.EarlyNames)
+			}
+			if browser.Headers != nil {
+				browserRequest.HeaderNames = slices.Clone(browser.Headers.Required)
+				browserRequest.HeaderNames = append(browserRequest.HeaderNames, browser.Headers.Alternatives...)
+			}
+			if browser.Callback != nil {
+				browserRequest.CallbackURLPrefixes = slices.Clone(browser.Callback.Prefixes)
+			}
+			challenge.Browser = browserRequest
 		}
 		status.AuthChallenge = challenge
 	}
