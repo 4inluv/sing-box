@@ -120,7 +120,7 @@ func (s *Session) applyWindowUpdate(frame *protocol.Frame) error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if n > int64(s.options.peer.StreamWindow-st.sendLeft) {
+	if n > int64(s.peerSettings().StreamWindow-st.sendLeft) {
 		return fmt.Errorf("stream WINDOW_UPDATE exceeds outstanding credit")
 	}
 	st.sendLeft += int(n)
@@ -209,7 +209,67 @@ func (s *Session) dataFrameLimit() int {
 		default:
 			n = s.options.multiFrame
 		}
-		n = min(n, s.options.peer.MaxFrameSize)
+		n = min(n, s.peerSettings().MaxFrameSize)
 	}
 	return min(n, s.maxFrameSize)
+}
+
+// applyServerSettings applies the server's authoritative settings
+// to a session that was created optimistically from cached
+// parameters (client side only). It runs in the read loop when
+// the CmdServerSettings correction frame arrives, which frame
+// ordering guarantees happens before any SYNACK is processed, so
+// no stream data can have been sent under the cached parameters.
+//
+// Session limits are replaced outright. Flow windows are adjusted
+// by the delta between the cached and the authoritative
+// advertisement, clamped so a shrinking window never revokes
+// credit already consumed; streams created later pick the new
+// values up from peerSettings.
+func (s *Session) applyServerSettings(frame *protocol.Frame) error {
+	settings, err := ParseServerSettingsFrame(frame)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.maxStreams = int(settings.MaxStreams)
+	s.reuseLimit = int(settings.ReuseLimit)
+	streams := make([]*Stream, 0, len(s.streams))
+	for _, st := range s.streams {
+		streams = append(streams, st)
+	}
+	s.mu.Unlock()
+
+	if settings.V2 != nil {
+		s.settingsMu.Lock()
+		old := s.options.peer
+		s.options.peer = settings.V2
+		s.settingsMu.Unlock()
+
+		f := s.flow
+		if old != nil && f.enabled {
+			dStream := settings.V2.StreamWindow - old.StreamWindow
+			dSession := settings.V2.SessionWindow - old.SessionWindow
+
+			f.mu.Lock()
+			f.sendWindow = settings.V2.SessionWindow
+			f.sendLeft = min(max(f.sendLeft+dSession, 0), f.sendWindow)
+			for _, st := range streams {
+				st.sendLeft = min(max(st.sendLeft+dStream, 0), settings.V2.StreamWindow)
+			}
+			f.signalLocked()
+			f.mu.Unlock()
+		}
+	}
+
+	if s.onServerSettings != nil {
+		s.onServerSettings(settings)
+	}
+
+	s.confirmOnce.Do(func() {
+		close(s.settingsConfirm)
+	})
+
+	return nil
 }

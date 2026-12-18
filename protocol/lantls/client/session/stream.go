@@ -67,6 +67,24 @@ type Session struct {
 	options sessionOptions
 	retired map[uint32]struct{}
 
+	// settingsMu guards options.peer, which is immutable for
+	// every session except an optimistic client session: there
+	// the server's authoritative settings arrive as a correction
+	// after the session has started (see applyServerSettings).
+	settingsMu sync.Mutex
+
+	// settingsConfirm is non-nil only on optimistic client
+	// sessions; it is closed once the server's authoritative
+	// settings have been applied.
+	settingsConfirm chan struct{}
+	confirmOnce     sync.Once
+
+	// onServerSettings, when set, is invoked with the
+	// authoritative server settings at the moment they are
+	// applied (synchronously during negotiation, or by the
+	// correction path on an optimistic session).
+	onServerSettings func(ServerSettings)
+
 	mu sync.Mutex
 
 	streams map[uint32]*Stream
@@ -495,7 +513,16 @@ func (s *Session) writeLoop() {
 				}
 			}
 		}
-		if !flush() {
+		// Burst coalescing (design v0.4 section 4, v0.5 F4):
+		// flush only once the queue has drained. Frames that are
+		// already waiting are written into the same buffered
+		// flush, so a cross-stream burst leaves as a small number
+		// of full TLS records instead of one record per frame,
+		// while a lone frame still flushes immediately and pays
+		// no added latency. This is also what makes TLS record
+		// sizes load-dependent: small when idle, up to the 16KiB
+		// record maximum under load.
+		if !s.queue.hasPending() && !flush() {
 			return
 		}
 		s.lastActivity.Store(time.Now().UnixNano())
@@ -603,10 +630,23 @@ func (s *Session) handleFrame(
 
 		return nil
 
-	case protocol.CmdSettings,
-		protocol.CmdServerSettings:
+	case protocol.CmdSettings:
 		// Settings negotiation is handled during session setup.
 		return nil
+
+	case protocol.CmdServerSettings:
+		// On an optimistic client session the server's
+		// authoritative settings arrive here, after launch, and
+		// replace the cached parameters the session was created
+		// with. Frame order guarantees this is processed before
+		// any SYNACK, so no stream data can precede the
+		// correction. On every other session the frame is
+		// unexpected and ignored, as before.
+		if s.settingsConfirm == nil {
+			return nil
+		}
+
+		return s.applyServerSettings(frame)
 
 	case protocol.CmdUDP:
 		if m := s.udpManager.Load(); m != nil {
@@ -746,10 +786,21 @@ func newStream(session *Session, id uint32) *Stream {
 		done: make(chan struct{}), remoteEOF: make(chan struct{}), writeGate: make(chan struct{}, 1)}
 	st.writeGate <- struct{}{}
 	if session.flow.enabled {
-		st.sendLeft = session.options.peer.StreamWindow
+		st.sendLeft = session.peerSettings().StreamWindow
 		st.recvLeft = session.options.local.StreamWindow
 	}
 	return st
+}
+
+// peerSettings returns the peer's currently applied V2 settings.
+// The value is fixed at construction for all sessions except
+// optimistic client sessions, where the server's correction
+// replaces it once.
+func (s *Session) peerSettings() *V2Settings {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+
+	return s.options.peer
 }
 
 func (st *Stream) markReady() { st.readyOnce.Do(func() { close(st.ready) }) }

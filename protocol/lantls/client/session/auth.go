@@ -2,7 +2,6 @@ package session
 
 import (
 	"crypto/ed25519"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -21,7 +20,7 @@ import (
 // connection and to this deployment. The wire magic is derived
 // from the deployment master secret and is never transmitted
 // out of band.
-func (c *Client) authenticateTLS(conn *tls.Conn) error {
+func (c *Client) authenticateTLS(conn transport.ClientConnection) error {
 	if c == nil {
 		return errors.New("client is nil")
 	}
@@ -50,7 +49,7 @@ func (c *Client) authenticateTLS(conn *tls.Conn) error {
 		return cryptox.ErrInvalidDeviceID
 	}
 
-	exporter, err := transport.Exporter(conn)
+	exporter, err := conn.TLSExporter()
 	if err != nil {
 		return fmt.Errorf("obtain TLS exporter: %w", err)
 	}
