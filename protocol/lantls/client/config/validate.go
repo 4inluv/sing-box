@@ -87,6 +87,17 @@ func validateTLSCommon(cfg TLSConfig) error {
 		)
 	}
 
+	switch cfg.Fingerprint {
+	case "", FingerprintChrome, FingerprintGo:
+	default:
+		return fmt.Errorf(
+			"tls.fingerprint must be %q or %q, got %q",
+			FingerprintChrome,
+			FingerprintGo,
+			cfg.Fingerprint,
+		)
+	}
+
 	if cfg.CertFile != "" {
 		if err := validateFilePath(
 			"tls.cert_file",

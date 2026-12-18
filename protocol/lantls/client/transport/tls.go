@@ -77,6 +77,12 @@ func NewServerTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
 
 		ClientAuth: tls.NoClientCert,
 
+		// The fallback backend (the real site this server hides
+		// behind) negotiates http/1.1 only, so the server selects
+		// exactly that when a client offers ALPN. Offering h2 here
+		// would diverge from the site's observable behaviour.
+		NextProtos: []string{"http/1.1"},
+
 		SessionTicketsDisabled: false,
 	}, nil
 }
@@ -120,6 +126,20 @@ func NewClientTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
 		RootCAs: rootCAs,
 
 		InsecureSkipVerify: false,
+
+		// Browsers always send ALPN when speaking HTTPS; a
+		// ClientHello without it is a visible non-browser signal.
+		// Offer what Chrome offers; the server (like the real
+		// site behind it) selects http/1.1.
+		NextProtos: []string{"h2", "http/1.1"},
+
+		// TLS 1.3 session resumption (PSK, 1-RTT, no early
+		// data): the server has always issued tickets, but
+		// without a cache the client never presented one and
+		// paid a full handshake for every session. The cache is
+		// per config instance, so every Client built from this
+		// config shares it across all of its dials.
+		ClientSessionCache: tls.NewLRUClientSessionCache(128),
 
 		SessionTicketsDisabled: false,
 	}, nil

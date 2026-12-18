@@ -60,7 +60,19 @@ type TLSConfig struct {
 	MaxVersion         string `json:"max_version"`
 	InsecureSkipVerify bool   `json:"insecure_skip_verify"`
 	RootCAFile         string `json:"root_ca_file"`
+
+	// Fingerprint selects the client TLS stack shape: "chrome"
+	// (the default, and the only meaningful value on clients)
+	// presents a current Chrome ClientHello via uTLS; "go" uses
+	// the standard library stack. Servers ignore it.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
+
+// ClientHello fingerprint modes for TLSConfig.Fingerprint.
+const (
+	FingerprintChrome = "chrome"
+	FingerprintGo     = "go"
+)
 
 // DeviceConfig represents a device registered on the server.
 type DeviceConfig struct {
