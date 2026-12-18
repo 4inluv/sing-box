@@ -21,6 +21,22 @@ var (
 	ErrInvalidTLS  = errors.New("invalid TLS configuration")
 )
 
+// lantlsCurvePreferences pins the key-exchange groups with the
+// post-quantum hybrid first. Since 2024, mainstream browsers
+// send an X25519MLKEM768 key share by default; a ClientHello
+// without one reads as a dated non-browser stack to passive
+// fingerprinters. Go's crypto/tls would pick the same default
+// today, but the preference is pinned explicitly so a future
+// toolchain or config change cannot silently drop it.
+func lantlsCurvePreferences() []tls.CurveID {
+	return []tls.CurveID{
+		tls.X25519MLKEM768,
+		tls.X25519,
+		tls.CurveP256,
+		tls.CurveP384,
+	}
+}
+
 // NewServerTLSConfig creates a TLS 1.3 server configuration.
 func NewServerTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
 	if cfg.CertFile == "" || cfg.KeyFile == "" {
@@ -52,6 +68,8 @@ func NewServerTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
 		MinVersion: tls.VersionTLS13,
 
 		MaxVersion: tls.VersionTLS13,
+
+		CurvePreferences: lantlsCurvePreferences(),
 
 		Certificates: []tls.Certificate{
 			certificate,
@@ -94,6 +112,8 @@ func NewClientTLSConfig(cfg config.TLSConfig) (*tls.Config, error) {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13,
 		MaxVersion: tls.VersionTLS13,
+
+		CurvePreferences: lantlsCurvePreferences(),
 
 		ServerName: cfg.ServerName,
 
