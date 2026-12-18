@@ -108,6 +108,12 @@ type UDPAssociation struct {
 	writeMu sync.Mutex
 
 	closeOnce sync.Once
+
+	// abortOnce is separate from closeOnce: Close() calls
+	// removeAssociation, which calls abort(); sharing one
+	// sync.Once across that nested call deadlocks (found by
+	// udp_panic_regression_test.go, 2026-12-18).
+	abortOnce sync.Once
 }
 
 // NewUDPServerManager creates a server-side UDP forwarding manager.
@@ -521,6 +527,15 @@ func (a *UDPAssociation) serverReadLoop() {
 		return
 	}
 
+	// Snapshot the conn once. Close/abort never nil the field
+	// (they close the conn instead), and this loop must never
+	// dereference a.conn racily: a nil here caused the
+	// 2026-12-18 08:57 server panic.
+	conn := a.conn
+	if conn == nil {
+		return
+	}
+
 	defer a.manager.wg.Done()
 
 	defer a.manager.removeAssociation(a.streamID)
@@ -530,13 +545,13 @@ func (a *UDPAssociation) serverReadLoop() {
 	defer clear(buffer)
 
 	for {
-		if err := a.conn.SetReadDeadline(
+		if err := conn.SetReadDeadline(
 			time.Now().Add(a.manager.idleTimeout),
 		); err != nil {
 			return
 		}
 
-		n, err := a.conn.Read(buffer)
+		n, err := conn.Read(buffer)
 
 		if err != nil {
 			if timeoutErr, ok := err.(net.Error); ok &&
@@ -757,13 +772,15 @@ func (a *UDPAssociation) writeDatagram(
 
 	closed := a.closed
 
+	conn := a.conn
+
 	a.mu.RUnlock()
 
-	if closed {
+	if closed || conn == nil {
 		return ErrUDPAssociationClosed
 	}
 
-	n, err := a.conn.Write(datagram)
+	n, err := conn.Write(datagram)
 	if err != nil {
 		return fmt.Errorf(
 			"write remote UDP datagram: %w",
@@ -837,7 +854,6 @@ func (a *UDPAssociation) Close() error {
 		a.closed = true
 
 		conn := a.conn
-		a.conn = nil
 
 		a.mu.Unlock()
 
@@ -868,13 +884,12 @@ func (a *UDPAssociation) abort() {
 		return
 	}
 
-	a.closeOnce.Do(func() {
+	a.abortOnce.Do(func() {
 		a.mu.Lock()
 
 		a.closed = true
 
 		conn := a.conn
-		a.conn = nil
 
 		a.mu.Unlock()
 
