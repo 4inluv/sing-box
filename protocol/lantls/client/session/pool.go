@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,7 +13,7 @@ import (
 
 const (
 	DefaultMinWarmSessions      = 2
-	DefaultMaxSessions          = 3
+	DefaultMaxSessions          = 4
 	DefaultMaxStreamsPerSession = 64
 	DefaultPoolIdleTimeout      = 300 * time.Second
 	DefaultPoolCheckInterval    = 5 * time.Second
@@ -55,12 +54,12 @@ type SessionPoolConfig struct {
 	// MinWarmSessions is the number of sessions maintained
 	// during normal operation.
 	//
-	// Allowed range: 1-2.
+	// Allowed range: 1-64 (not above MaxSessions).
 	MinWarmSessions int
 
 	// MaxSessions is the maximum number of concurrent sessions.
 	//
-	// Allowed range: MinWarmSessions-3.
+	// Allowed range: MinWarmSessions-64.
 	MaxSessions int
 
 	// MaxStreamsPerSession limits concurrent logical streams
@@ -95,17 +94,17 @@ func DefaultSessionPoolConfig() SessionPoolConfig {
 // Validate checks the pool configuration.
 func (c SessionPoolConfig) Validate() error {
 	if c.MinWarmSessions < 1 ||
-		c.MinWarmSessions > 2 {
+		c.MinWarmSessions > 64 {
 		return fmt.Errorf(
-			"%w: MinWarmSessions must be between 1 and 2",
+			"%w: MinWarmSessions must be between 1 and 64",
 			ErrPoolInvalidConfig,
 		)
 	}
 
 	if c.MaxSessions < c.MinWarmSessions ||
-		c.MaxSessions > 3 {
+		c.MaxSessions > 64 {
 		return fmt.Errorf(
-			"%w: MaxSessions must be between MinWarmSessions and 3",
+			"%w: MaxSessions must be between MinWarmSessions and 64",
 			ErrPoolInvalidConfig,
 		)
 	}
@@ -478,54 +477,27 @@ func (p *SessionPool) available(
 // selectEntryLocked chooses the least-loaded available session.
 //
 // Caller must hold p.mu.
-func (p *SessionPool) selectEntryLocked(
-	class TrafficClass,
-) *sessionEntry {
-	candidates := make(
-		[]*sessionEntry,
-		0,
-		len(p.entries),
-	)
-
+func (p *SessionPool) selectEntryLocked(class TrafficClass) *sessionEntry {
+	// The class argument remains for API compatibility. Both classes now
+	// distribute new streams by count + send debt; existing streams never move.
+	_ = class
+	var selected *sessionEntry
+	var best int64
 	for _, entry := range p.entries {
 		if !p.available(entry) {
 			continue
 		}
-
-		candidates = append(
-			candidates,
-			entry,
-		)
+		score := p.loadScore(entry)
+		if selected == nil || score < best || (score == best && entry.id < selected.id) {
+			selected, best = entry, score
+		}
 	}
+	return selected
+}
 
-	if len(candidates) == 0 {
-		return nil
-	}
-
-	// Interactive traffic prefers the least-loaded session.
-	//
-	// Bulk traffic prefers the most-loaded eligible session
-	// to consolidate heavy traffic and isolate interactive flows.
-	sort.Slice(
-		candidates,
-		func(i, j int) bool {
-			loadI := p.effectiveLoad(candidates[i])
-			loadJ := p.effectiveLoad(candidates[j])
-
-			if loadI == loadJ {
-				return candidates[i].id <
-					candidates[j].id
-			}
-
-			if class == TrafficBulk {
-				return loadI > loadJ
-			}
-
-			return loadI < loadJ
-		},
-	)
-
-	return candidates[0]
+func (p *SessionPool) loadScore(entry *sessionEntry) int64 {
+	const streamWeight = 256 << 10
+	return int64(p.effectiveLoad(entry))*streamWeight + entry.session.UnacknowledgedBytes()
 }
 
 // acquire reserves one session for an outgoing logical stream.
@@ -567,20 +539,38 @@ func (p *SessionPool) acquire(
 		}
 
 		entry := p.selectEntryLocked(class)
-
-		if entry != nil {
+		canCreate := len(p.entries)+p.creating < p.cfg.MaxSessions
+		if entry != nil && (!canCreate || p.loadScore(entry) == 0) {
 			entry.reservations.Add(1)
-			entry.lastUsed.Store(
-				time.Now().UnixNano(),
-			)
-
+			entry.lastUsed.Store(time.Now().UnixNano())
 			p.mu.Unlock()
-
 			return entry, nil
 		}
-
-		canCreate := len(p.entries)+p.creating <
-			p.cfg.MaxSessions
+		if entry != nil && canCreate {
+			p.mu.Unlock()
+			newEntry, err := p.createSession(ctx, true)
+			if err == nil {
+				return newEntry, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// If an extra connection fails, fall back to a healthy existing
+			// one instead of rejecting a stream or spinning on repeated dials.
+			p.mu.Lock()
+			entry = p.selectEntryLocked(class)
+			if entry != nil && !p.closed {
+				entry.reservations.Add(1)
+				entry.lastUsed.Store(time.Now().UnixNano())
+				p.mu.Unlock()
+				return entry, nil
+			}
+			p.mu.Unlock()
+			if !errors.Is(err, ErrPoolAtCapacity) {
+				return nil, err
+			}
+			continue
+		}
 
 		if canCreate {
 			p.mu.Unlock()
@@ -780,8 +770,8 @@ func (p *SessionPool) SelectSession() (*Session, error) {
 		}
 
 		if selected == nil ||
-			p.effectiveLoad(entry) <
-				p.effectiveLoad(selected) {
+			p.loadScore(entry) <
+				p.loadScore(selected) {
 			selected = entry
 		}
 	}
@@ -860,11 +850,11 @@ func (p *SessionPool) Prune() int {
 			entry.reservations.Load() == 0 &&
 			idleDuration >= p.cfg.IdleTimeout
 
-		excessIdle := idle &&
-			len(p.entries)-len(remove) >
-				p.cfg.MinWarmSessions
+		excessIdle := idle && len(p.entries) > p.cfg.MinWarmSessions
+		exhausted := entry.session.Load() == 0 && entry.reservations.Load() == 0 &&
+			entry.session.TotalStreams() >= entry.session.reuseLimit
 
-		if unhealthy || excessIdle {
+		if unhealthy || excessIdle || exhausted {
 			delete(p.entries, id)
 			remove = append(remove, entry)
 		}

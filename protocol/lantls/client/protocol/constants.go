@@ -62,7 +62,7 @@ const (
 
 	CmdUDP Command = 0x0B
 
-	// Reserved for future flow-control extensions.
+	// Returns consumed byte credit to a stream or the session.
 	CmdWindowUpdate Command = 0x0C
 )
 
@@ -124,9 +124,7 @@ func (c Command) IsStreamCommand() bool {
 
 // RequiresStreamID reports whether a command must reference a stream.
 //
-// CmdWindowUpdate carries per-stream credit (design v0.4: the
-// credit window is per stream), so it references a stream even
-// though session-level credit accounting is out of pilot scope.
+// CmdWindowUpdate accepts either ID zero (session) or a nonzero stream ID.
 func (c Command) RequiresStreamID() bool {
 	switch c {
 
@@ -136,8 +134,7 @@ func (c Command) RequiresStreamID() bool {
 		CmdPSH,
 		CmdFIN,
 		CmdRST,
-		CmdUDP,
-		CmdWindowUpdate:
+		CmdUDP:
 		return true
 	default:
 		return false

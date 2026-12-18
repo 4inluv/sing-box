@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box/protocol/lantls/client/config"
 	"github.com/sagernet/sing-box/protocol/lantls/client/cryptox"
 	"github.com/sagernet/sing-box/protocol/lantls/client/protocol"
+	"github.com/sagernet/sing-box/protocol/lantls/client/relay"
 	"github.com/sagernet/sing-box/protocol/lantls/client/transport"
 )
 
@@ -203,6 +204,11 @@ func NewServer(
 	if cfg == nil {
 		return nil, errors.New("server configuration cannot be nil")
 	}
+	cfgCopy := *cfg
+	cfg = &cfgCopy
+	if err := cfg.ApplyV2Defaults(); err != nil {
+		return nil, err
+	}
 
 	if tlsConfig == nil {
 		return nil, errors.New("TLS configuration cannot be nil")
@@ -218,6 +224,13 @@ func NewServer(
 			err,
 		)
 	}
+
+	effective, err := protocol.DeploymentWireSecret(masterSecret, cfg.DeploymentID)
+	clear(masterSecret)
+	if err != nil {
+		return nil, fmt.Errorf("derive deployment wire secret: %w", err)
+	}
+	masterSecret = effective
 
 	deviceKeys := make(
 		map[byte]ed25519.PublicKey,
@@ -606,19 +619,23 @@ func (s *Server) runFallback(
 		}
 	}
 
-	done := make(chan struct{}, 2)
-
-	go func() {
-		_, _ = io.Copy(backend, conn)
-		done <- struct{}{}
-	}()
-
-	go func() {
-		_, _ = io.Copy(conn, backend)
-		done <- struct{}{}
-	}()
-
-	<-done
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close(); _ = backend.Close() })
+	defer stop()
+	results := make(chan error, 2)
+	copyDirection := func(dst, src *tls.Conn) {
+		_, err := relay.Copy(dst, src, s.cfg.RelayBufferSize)
+		if err == nil {
+			err = dst.CloseWrite()
+		}
+		results <- err
+	}
+	go copyDirection(backend, conn)
+	go copyDirection(conn, backend)
+	if err := <-results; err != nil {
+		_ = conn.Close()
+		_ = backend.Close()
+	}
+	<-results
 }
 
 // runServerSession runs one authenticated server-side session:
@@ -642,8 +659,16 @@ func runServerSession(
 		maxFrame = protocol.DefaultMaxFrameSize
 	}
 
-	// Settings negotiation happens before the session takes over
-	// the connection (design v0.4 section 5).
+	// Settings negotiation happens before the session takes over.
+	timeout := time.Duration(s.cfg.Network.HandshakeTimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	frame, err := codec.ReadFrame(conn, maxFrame)
 	if err != nil {
 		return fmt.Errorf(
@@ -660,7 +685,15 @@ func runServerSession(
 		)
 	}
 
+	if clientSettings.V2 != nil {
+		return fmt.Errorf("unexpected extension in initial client settings")
+	}
+	if clientSettings.MaxVersion < byte(s.cfg.Protocol.MinVersion) {
+		return ErrUnsupportedProtocolVersion
+	}
+
 	configured := ServerSettings{
+		V2: advertiseV2(s.cfg.Protocol, s.cfg.Padding),
 		IdleTimeoutSeconds: uint32(
 			s.cfg.Session.IdleTimeoutSeconds,
 		),
@@ -710,6 +743,27 @@ func runServerSession(
 		)
 	}
 
+	var peer *V2Settings
+	if negotiated.V2 != nil {
+		ack, err := codec.ReadFrame(conn, maxFrame)
+		if err != nil {
+			return fmt.Errorf("read v2 client settings: %w", err)
+		}
+		extended, err := ParseClientSettingsFrame(ack)
+		if err != nil {
+			return err
+		}
+		if extended.V2 == nil || extended.ClientName != clientSettings.ClientName || extended.MaxVersion != clientSettings.MaxVersion {
+			return fmt.Errorf("invalid v2 settings confirmation")
+		}
+		peer = extended.V2
+		maxFrame = min(maxFrame, peer.MaxFrameSize)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return err
+	}
+	options := makeSessionOptions(s.cfg.Protocol, s.cfg.Padding, s.cfg.RelayBufferSize, negotiated.V2, peer)
+
 	lifetime := time.Duration(
 		s.cfg.Session.MaxLifetimeSeconds,
 	) * time.Second
@@ -720,14 +774,8 @@ func runServerSession(
 		) * time.Second
 	}
 
-	sess, err := NewSessionWithCodec(
-		conn,
-		codec,
-		maxFrame,
-		int(negotiated.MaxStreams),
-		lifetime,
-		int(negotiated.ReuseLimit),
-	)
+	sess, err := newConfiguredSession(conn, codec, maxFrame, int(negotiated.MaxStreams),
+		lifetime, int(negotiated.ReuseLimit), options)
 	if err != nil {
 		return fmt.Errorf(
 			"create session: %w",
@@ -770,6 +818,7 @@ func runServerSession(
 		}
 	}
 
+	sess.launch()
 	select {
 	case <-ctx.Done():
 	case <-sess.Done():
@@ -882,6 +931,11 @@ func NewClient(
 	if cfg == nil {
 		return nil, errors.New("client configuration cannot be nil")
 	}
+	cfgCopy := *cfg
+	cfg = &cfgCopy
+	if err := cfg.ApplyV2Defaults(); err != nil {
+		return nil, err
+	}
 
 	if tlsConfig == nil {
 		return nil, errors.New("TLS configuration cannot be nil")
@@ -922,7 +976,9 @@ func NewClient(
 
 // NewClientWithKeys creates a client from in-memory key material
 // instead of files. It takes ownership of masterSecret and
-// privateKey (they are cleared by Close).
+// privateKey (they are cleared by Close). The deployment wire
+// secret is derived from cfg.DeploymentID exactly as in NewClient
+// (empty or "jp" keeps the legacy derivation).
 //
 // This is the entry point for embedding the client in another
 // stack (e.g. sing-box) where secrets arrive as configuration
@@ -936,21 +992,34 @@ func NewClientWithKeys(
 	if cfg == nil {
 		return nil, errors.New("client configuration cannot be nil")
 	}
+	cfgCopy := *cfg
+	cfg = &cfgCopy
+	if err := cfg.ApplyV2Defaults(); err != nil {
+		return nil, err
+	}
 
 	if tlsConfig == nil {
 		return nil, errors.New("TLS configuration cannot be nil")
 	}
 
-	if len(masterSecret) == 0 {
-		return nil, errors.New("master secret cannot be empty")
+	if len(masterSecret) != cryptox.MasterSecretSize {
+		return nil, cryptox.ErrInvalidMasterSecret
 	}
 
 	if len(privateKey) != ed25519.PrivateKeySize {
 		return nil, ErrInvalidPrivateKey
 	}
 
+	effective, err := protocol.DeploymentWireSecret(masterSecret, cfg.DeploymentID)
+	clear(masterSecret)
+	if err != nil {
+		return nil, fmt.Errorf("derive deployment wire secret: %w", err)
+	}
+
 	tlsClone, err := transport.CloneTLSConfig(tlsConfig)
 	if err != nil {
+		clear(effective)
+
 		return nil, fmt.Errorf(
 			"clone TLS configuration: %w",
 			err,
@@ -960,7 +1029,7 @@ func NewClientWithKeys(
 	return &Client{
 		cfg:          cfg,
 		tlsConfig:    tlsClone,
-		masterSecret: masterSecret,
+		masterSecret: effective,
 		privateKey:   privateKey,
 	}, nil
 }
@@ -1049,10 +1118,12 @@ func (c *Client) StartPool(
 
 	runCtx, cancel := context.WithCancel(ctx)
 	c.runCancel = cancel
+	master := append([]byte(nil), c.masterSecret...)
 
 	c.mu.Unlock()
+	defer clear(master)
 
-	codec, err := protocol.DeriveCommandCodec(c.masterSecret)
+	codec, err := protocol.DeriveCommandCodec(master)
 	if err != nil {
 		cancel()
 
@@ -1062,7 +1133,7 @@ func (c *Client) StartPool(
 		)
 	}
 
-	maxFrame := protocol.DefaultMaxFrameSize
+	maxFrame := c.cfg.Protocol.MaxFrameSize
 
 	factory := func(
 		fctx context.Context,
@@ -1155,6 +1226,21 @@ func (c *Client) dialSession(
 		)
 	}
 
+	// Keep authentication + Settings bounded and cancelable.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	timeout := time.Duration(c.cfg.Network.HandshakeTimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	if err := c.authenticateTLS(conn); err != nil {
 		conn.Close()
 
@@ -1164,7 +1250,7 @@ func (c *Client) dialSession(
 	settingsFrame, err := NewClientSettingsFrame(
 		ClientSettings{
 			ClientName: "lantls-client",
-			MaxVersion: protocol.ProtocolVersion,
+			MaxVersion: CurrentProtocolVersion,
 		},
 	)
 	if err != nil {
@@ -1205,18 +1291,39 @@ func (c *Client) dialSession(
 		)
 	}
 
+	var local *V2Settings
+	if serverSettings.V2 != nil {
+		local = advertiseV2(c.cfg.Protocol, c.cfg.Padding)
+		ack, err := NewClientSettingsFrame(ClientSettings{ClientName: "lantls-client", MaxVersion: CurrentProtocolVersion, V2: local})
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		if err := codec.WriteFrame(conn, ack, min(maxFrame, serverSettings.V2.MaxFrameSize)); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("write v2 client settings: %w", err)
+		}
+		maxFrame = min(maxFrame, serverSettings.V2.MaxFrameSize)
+	} else if c.cfg.Protocol.MinVersion >= 2 {
+		_ = conn.Close()
+		return nil, ErrUnsupportedProtocolVersion
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if !stop() && ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
+	options := makeSessionOptions(c.cfg.Protocol, c.cfg.Padding, c.cfg.RelayBufferSize, local, serverSettings.V2)
+
 	lifetime := time.Duration(
 		protocol.DefaultMaxLifetimeSeconds,
 	) * time.Second
 
-	sess, err := NewSessionWithCodec(
-		conn,
-		codec,
-		maxFrame,
-		int(serverSettings.MaxStreams),
-		lifetime,
-		int(serverSettings.ReuseLimit),
-	)
+	sess, err := newConfiguredSession(conn, codec, maxFrame, int(serverSettings.MaxStreams),
+		lifetime, int(serverSettings.ReuseLimit), options)
 	if err != nil {
 		conn.Close()
 
@@ -1227,6 +1334,7 @@ func (c *Client) dialSession(
 	}
 
 	attachSessionControllersWithScheme(sess, c.paddingScheme)
+	sess.launch()
 
 	return sess, nil
 }
