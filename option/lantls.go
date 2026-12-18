@@ -35,6 +35,11 @@ type LanTLSOutboundOptions struct {
 	// padding scheme (v0.4 syntax, e.g.
 	// "stop=8,0=1200-1400,1=800-1200,...").
 	PaddingScheme string `json:"padding_scheme,omitempty"`
+	// TLSFingerprint selects the ClientHello shape: "chrome"
+	// (default) presents a current Chrome fingerprint via uTLS
+	// (GREASE, Chrome extension set, X25519MLKEM768 key share);
+	// "go" uses the standard library TLS stack.
+	TLSFingerprint string `json:"tls_fingerprint,omitempty"`
 	// DeploymentID selects the deployment's wire-format domain
 	// (v2). Empty or "jp" keeps the legacy JP derivation; other
 	// values ("sg", "us", ...) derive a separate wire format from

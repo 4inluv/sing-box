@@ -80,10 +80,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 
 	tlsConfig, err := lantransport.NewClientTLSConfig(lanconfig.TLSConfig{
-		Enabled:    true,
-		ServerName: serverName,
-		MinVersion: "1.3",
-		MaxVersion: "1.3",
+		Enabled:     true,
+		ServerName:  serverName,
+		MinVersion:  "1.3",
+		MaxVersion:  "1.3",
+		Fingerprint: options.TLSFingerprint,
 	})
 	if err != nil {
 		clear(masterSecret)
@@ -98,10 +99,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		},
 		Server: outbound.server.String(),
 		TLS: lanconfig.TLSConfig{
-			Enabled:    true,
-			ServerName: serverName,
-			MinVersion: "1.3",
-			MaxVersion: "1.3",
+			Enabled:     true,
+			ServerName:  serverName,
+			MinVersion:  "1.3",
+			MaxVersion:  "1.3",
+			Fingerprint: options.TLSFingerprint,
 		},
 		Device: lanconfig.ClientDeviceConfig{
 			ID: options.DeviceID,

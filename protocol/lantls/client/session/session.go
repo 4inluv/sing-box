@@ -62,6 +62,8 @@ type Client struct {
 	cfg       *config.ClientConfig
 	tlsConfig *tls.Config
 
+	dialer *transport.ClientDialer
+
 	masterSecret []byte
 	privateKey   ed25519.PrivateKey
 
@@ -81,6 +83,15 @@ type Client struct {
 	closed    bool
 
 	closeOnce sync.Once
+
+	// Settings negotiation state (design v3): the authoritative
+	// settings of the most recent successful negotiation are
+	// cached so pool redials can open sessions optimistically,
+	// and a server that predates single-flight negotiation is
+	// remembered so later dials use the legacy two-step directly.
+	negoMu     sync.Mutex
+	negoCache  *ServerSettings
+	negoLegacy bool
 }
 
 // loadPrivateKey loads an Ed25519 private key from PKCS#8 PEM.
@@ -685,8 +696,8 @@ func runServerSession(
 		)
 	}
 
-	if clientSettings.V2 != nil {
-		return fmt.Errorf("unexpected extension in initial client settings")
+	if clientSettings.V2 != nil && clientSettings.MaxVersion < 2 {
+		return fmt.Errorf("v2 settings from protocol v1 client")
 	}
 	if clientSettings.MaxVersion < byte(s.cfg.Protocol.MinVersion) {
 		return ErrUnsupportedProtocolVersion
@@ -745,19 +756,30 @@ func runServerSession(
 
 	var peer *V2Settings
 	if negotiated.V2 != nil {
-		ack, err := codec.ReadFrame(conn, maxFrame)
-		if err != nil {
-			return fmt.Errorf("read v2 client settings: %w", err)
+		if clientSettings.V2 != nil {
+			// Single-flight negotiation (design v3): the
+			// client's V2 parameters arrived with the initial
+			// Settings, so no confirmation frame follows. The
+			// server settings written above reach a pipelining
+			// client as a correction, applied by its session
+			// before any SYNACK is processed.
+			peer = clientSettings.V2
+			maxFrame = min(maxFrame, peer.MaxFrameSize)
+		} else {
+			ack, err := codec.ReadFrame(conn, maxFrame)
+			if err != nil {
+				return fmt.Errorf("read v2 client settings: %w", err)
+			}
+			extended, err := ParseClientSettingsFrame(ack)
+			if err != nil {
+				return err
+			}
+			if extended.V2 == nil || extended.ClientName != clientSettings.ClientName || extended.MaxVersion != clientSettings.MaxVersion {
+				return fmt.Errorf("invalid v2 settings confirmation")
+			}
+			peer = extended.V2
+			maxFrame = min(maxFrame, peer.MaxFrameSize)
 		}
-		extended, err := ParseClientSettingsFrame(ack)
-		if err != nil {
-			return err
-		}
-		if extended.V2 == nil || extended.ClientName != clientSettings.ClientName || extended.MaxVersion != clientSettings.MaxVersion {
-			return fmt.Errorf("invalid v2 settings confirmation")
-		}
-		peer = extended.V2
-		maxFrame = min(maxFrame, peer.MaxFrameSize)
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return err
@@ -1029,6 +1051,7 @@ func NewClientWithKeys(
 	return &Client{
 		cfg:          cfg,
 		tlsConfig:    tlsClone,
+		dialer:       transport.NewClientDialer(),
 		masterSecret: effective,
 		privateKey:   privateKey,
 	}, nil
@@ -1181,15 +1204,116 @@ func (c *Client) StartPool(
 	return pool, nil
 }
 
+// negotiationSnapshot returns the cached authoritative server
+// settings and whether the server is known to require the legacy
+// two-step Settings exchange.
+func (c *Client) negotiationSnapshot() (*ServerSettings, bool) {
+	c.negoMu.Lock()
+	defer c.negoMu.Unlock()
+
+	var cached *ServerSettings
+	if c.negoCache != nil {
+		settings := *c.negoCache
+		cached = &settings
+	}
+
+	return cached, c.negoLegacy
+}
+
+// recordNegotiation stores the authoritative settings of a
+// successful negotiation and clears the legacy-server mark: the
+// server demonstrably speaks the current protocol.
+func (c *Client) recordNegotiation(settings ServerSettings) {
+	c.negoMu.Lock()
+	defer c.negoMu.Unlock()
+
+	stored := settings
+	c.negoCache = &stored
+	c.negoLegacy = false
+}
+
+// recordLegacyServer remembers that the server rejected (or
+// could not complete) single-flight Settings negotiation, so
+// subsequent dials use the legacy two-step directly.
+func (c *Client) recordLegacyServer() {
+	c.negoMu.Lock()
+	defer c.negoMu.Unlock()
+
+	c.negoLegacy = true
+}
+
 // dialSession performs the complete client-side connection
 // procedure: TLS handshake, authentication, Settings negotiation
 // and session initialization. It is the SessionFactory used by
 // the client pool.
+//
+// Negotiation strategy (design v3, replacing the v2 two-step):
+//
+//   - With cached settings from an earlier negotiation, the
+//     session is created optimistically: the client advertises
+//     its V2 parameters in the first Settings, builds the
+//     session from the cached server parameters and returns it
+//     immediately, so the pool can pipeline stream SYNs in the
+//     same flight. The server's authoritative settings arrive
+//     as a correction frame and are applied by the session
+//     before any SYNACK can be processed.
+//   - Without a cache, the client still advertises V2 in the
+//     first Settings but waits for the server's reply
+//     (single-flight synchronous). A server that predates this
+//     rejects V2 in the initial Settings and drops the
+//     connection; that failure is detected here and retried
+//     once with the legacy two-step.
+//   - A server known to be legacy is dialed with the two-step
+//     directly.
 func (c *Client) dialSession(
 	ctx context.Context,
 	codec *protocol.CommandCodec,
 	maxFrame int,
 ) (*Session, error) {
+	cached, legacy := c.negotiationSnapshot()
+
+	if !legacy && cached != nil && cached.V2 != nil {
+		return c.dialSessionOptimistic(ctx, codec, maxFrame, *cached)
+	}
+
+	if !legacy {
+		sess, rejected, err := c.dialSessionSync(ctx, codec, maxFrame, true)
+		if err == nil {
+			return sess, nil
+		}
+
+		if !rejected {
+			return nil, err
+		}
+
+		// The server predates single-flight negotiation.
+		c.recordLegacyServer()
+	}
+
+	return c.dialSessionSyncLegacy(ctx, codec, maxFrame)
+}
+
+// dialSessionSyncLegacy is the pre-v3 two-step negotiation, kept
+// verbatim for servers that reject V2 parameters in the initial
+// Settings.
+func (c *Client) dialSessionSyncLegacy(
+	ctx context.Context,
+	codec *protocol.CommandCodec,
+	maxFrame int,
+) (*Session, error) {
+	sess, _, err := c.dialSessionSync(ctx, codec, maxFrame, false)
+	return sess, err
+}
+
+// connectAuthenticated dials the server and completes TLS and
+// lantls authentication, returning the connection with the
+// negotiation deadline still armed. The caller owns the
+// connection and must clear the deadline before handing it to a
+// session.
+func (c *Client) connectAuthenticated(
+	ctx context.Context,
+	codec *protocol.CommandCodec,
+) (transport.ClientConnection, func() bool, error) {
 	dialTimeout := time.Duration(
 		c.cfg.Network.DialTimeoutSeconds,
 	) * time.Second
@@ -1198,29 +1322,16 @@ func (c *Client) dialSession(
 		dialTimeout = 10 * time.Second
 	}
 
-	var conn *tls.Conn
-
-	var err error
-
-	if c.dialFunc != nil {
-		conn, err = transport.DialTLSWithDialFunc(
-			ctx,
-			c.cfg.Server,
-			c.tlsConfig,
-			dialTimeout,
-			c.dialFunc,
-		)
-	} else {
-		conn, err = transport.DialTLS(
-			ctx,
-			c.cfg.Server,
-			c.tlsConfig,
-			dialTimeout,
-		)
-	}
-
+	conn, err := c.dialer.Dial(
+		ctx,
+		c.cfg.Server,
+		c.tlsConfig,
+		dialTimeout,
+		c.cfg.TLS.Fingerprint,
+		c.dialFunc,
+	)
 	if err != nil {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"dial server: %w",
 			err,
 		)
@@ -1228,7 +1339,7 @@ func (c *Client) dialSession(
 
 	// Keep authentication + Settings bounded and cancelable.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+
 	timeout := time.Duration(c.cfg.Network.HandshakeTimeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -1239,22 +1350,207 @@ func (c *Client) dialSession(
 	}
 	if err := conn.SetDeadline(deadline); err != nil {
 		_ = conn.Close()
-		return nil, err
+		stop()
+		return nil, nil, err
 	}
 	if err := c.authenticateTLS(conn); err != nil {
 		conn.Close()
+		stop()
 
+		return nil, nil, err
+	}
+
+	return conn, stop, nil
+}
+
+// finishDial clears the negotiation deadline and checks for
+// cancellation, mirroring the pre-v3 dial sequence.
+func finishDial(
+	ctx context.Context,
+	conn transport.ClientConnection,
+	stop func() bool,
+) error {
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	if !stop() && ctx.Err() != nil {
+		_ = conn.Close()
+		return ctx.Err()
+	}
+	return nil
+}
+
+// dialSessionSync negotiates synchronously: it writes the first
+// Settings (carrying the client's V2 parameters when singleFlight
+// is set, without them otherwise) and waits for the server's
+// reply before creating the session.
+//
+// The rejected result reports whether the failure happened
+// during the Settings exchange itself, which is how a pre-v3
+// server manifests (it drops the connection instead of
+// replying); dial and authentication failures are not rejections.
+func (c *Client) dialSessionSync(
+	ctx context.Context,
+	codec *protocol.CommandCodec,
+	maxFrame int,
+	singleFlight bool,
+) (sess *Session, rejected bool, err error) {
+	conn, stop, err := c.connectAuthenticated(ctx, codec)
+	if err != nil {
+		return nil, false, err
+	}
+
+	local := advertiseV2(c.cfg.Protocol, c.cfg.Padding)
+
+	first := ClientSettings{
+		ClientName: "lantls-client",
+		MaxVersion: CurrentProtocolVersion,
+	}
+	if singleFlight {
+		first.V2 = local
+	}
+
+	settingsFrame, err := NewClientSettingsFrame(first)
+	if err != nil {
+		conn.Close()
+		stop()
+
+		return nil, false, fmt.Errorf(
+			"build client settings: %w",
+			err,
+		)
+	}
+
+	if err := codec.WriteFrame(conn, settingsFrame, maxFrame); err != nil {
+		conn.Close()
+		stop()
+
+		return nil, true, fmt.Errorf(
+			"write client settings: %w",
+			err,
+		)
+	}
+
+	response, err := codec.ReadFrame(conn, maxFrame)
+	if err != nil {
+		conn.Close()
+		stop()
+
+		return nil, true, fmt.Errorf(
+			"read server settings: %w",
+			err,
+		)
+	}
+
+	serverSettings, err := ParseServerSettingsFrame(response)
+	if err != nil {
+		conn.Close()
+		stop()
+
+		return nil, true, fmt.Errorf(
+			"parse server settings: %w",
+			err,
+		)
+	}
+
+	if !singleFlight {
+		// Legacy two-step: the server's reply carried its V2
+		// parameters; confirm ours in a second Settings before
+		// the session starts.
+		if serverSettings.V2 != nil {
+			ack, err := NewClientSettingsFrame(ClientSettings{ClientName: "lantls-client", MaxVersion: CurrentProtocolVersion, V2: local})
+			if err != nil {
+				_ = conn.Close()
+				stop()
+				return nil, false, err
+			}
+			if err := codec.WriteFrame(conn, ack, min(maxFrame, serverSettings.V2.MaxFrameSize)); err != nil {
+				_ = conn.Close()
+				stop()
+				return nil, false, fmt.Errorf("write v2 client settings: %w", err)
+			}
+			maxFrame = min(maxFrame, serverSettings.V2.MaxFrameSize)
+		} else {
+			local = nil
+		}
+	} else if serverSettings.V2 != nil {
+		maxFrame = min(maxFrame, serverSettings.V2.MaxFrameSize)
+	} else {
+		// The server ignored the V2 advertisement entirely;
+		// run this session as a v1 session, as a pre-v3 client
+		// would have.
+		local = nil
+	}
+
+	if serverSettings.V2 == nil && c.cfg.Protocol.MinVersion >= 2 {
+		_ = conn.Close()
+		stop()
+		return nil, false, ErrUnsupportedProtocolVersion
+	}
+
+	if err := finishDial(ctx, conn, stop); err != nil {
+		return nil, false, err
+	}
+
+	options := makeSessionOptions(c.cfg.Protocol, c.cfg.Padding, c.cfg.RelayBufferSize, local, serverSettings.V2)
+
+	lifetime := time.Duration(
+		protocol.DefaultMaxLifetimeSeconds,
+	) * time.Second
+
+	sess, err = newConfiguredSession(conn, codec, maxFrame, int(serverSettings.MaxStreams),
+		lifetime, int(serverSettings.ReuseLimit), options)
+	if err != nil {
+		conn.Close()
+
+		return nil, false, fmt.Errorf(
+			"create session: %w",
+			err,
+		)
+	}
+
+	c.recordNegotiation(serverSettings)
+
+	attachSessionControllersWithScheme(sess, c.paddingScheme)
+	sess.launch()
+
+	return sess, false, nil
+}
+
+// dialSessionOptimistic creates a session from the cached server
+// settings without waiting for the server's reply: the first
+// Settings carries the client's V2 parameters, the session is
+// built from the cache and returned immediately so the pool can
+// pipeline stream SYNs in the same flight. The server's
+// authoritative settings arrive as a CmdServerSettings frame and
+// are applied by the session's correction path (see
+// Session.applyServerSettings) before any SYNACK is processed.
+//
+// If the session dies before the correction arrives, the server
+// may predate single-flight negotiation; it is remembered as
+// legacy and later dials use the two-step.
+func (c *Client) dialSessionOptimistic(
+	ctx context.Context,
+	codec *protocol.CommandCodec,
+	maxFrame int,
+	cached ServerSettings,
+) (*Session, error) {
+	conn, stop, err := c.connectAuthenticated(ctx, codec)
+	if err != nil {
 		return nil, err
 	}
 
-	settingsFrame, err := NewClientSettingsFrame(
-		ClientSettings{
-			ClientName: "lantls-client",
-			MaxVersion: CurrentProtocolVersion,
-		},
-	)
+	local := advertiseV2(c.cfg.Protocol, c.cfg.Padding)
+
+	settingsFrame, err := NewClientSettingsFrame(ClientSettings{
+		ClientName: "lantls-client",
+		MaxVersion: CurrentProtocolVersion,
+		V2:         local,
+	})
 	if err != nil {
 		conn.Close()
+		stop()
 
 		return nil, fmt.Errorf(
 			"build client settings: %w",
@@ -1264,6 +1560,7 @@ func (c *Client) dialSession(
 
 	if err := codec.WriteFrame(conn, settingsFrame, maxFrame); err != nil {
 		conn.Close()
+		stop()
 
 		return nil, fmt.Errorf(
 			"write client settings: %w",
@@ -1271,59 +1568,18 @@ func (c *Client) dialSession(
 		)
 	}
 
-	response, err := codec.ReadFrame(conn, maxFrame)
-	if err != nil {
-		conn.Close()
-
-		return nil, fmt.Errorf(
-			"read server settings: %w",
-			err,
-		)
-	}
-
-	serverSettings, err := ParseServerSettingsFrame(response)
-	if err != nil {
-		conn.Close()
-
-		return nil, fmt.Errorf(
-			"parse server settings: %w",
-			err,
-		)
-	}
-
-	var local *V2Settings
-	if serverSettings.V2 != nil {
-		local = advertiseV2(c.cfg.Protocol, c.cfg.Padding)
-		ack, err := NewClientSettingsFrame(ClientSettings{ClientName: "lantls-client", MaxVersion: CurrentProtocolVersion, V2: local})
-		if err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		if err := codec.WriteFrame(conn, ack, min(maxFrame, serverSettings.V2.MaxFrameSize)); err != nil {
-			_ = conn.Close()
-			return nil, fmt.Errorf("write v2 client settings: %w", err)
-		}
-		maxFrame = min(maxFrame, serverSettings.V2.MaxFrameSize)
-	} else if c.cfg.Protocol.MinVersion >= 2 {
-		_ = conn.Close()
-		return nil, ErrUnsupportedProtocolVersion
-	}
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		_ = conn.Close()
+	if err := finishDial(ctx, conn, stop); err != nil {
 		return nil, err
 	}
-	if !stop() && ctx.Err() != nil {
-		_ = conn.Close()
-		return nil, ctx.Err()
-	}
-	options := makeSessionOptions(c.cfg.Protocol, c.cfg.Padding, c.cfg.RelayBufferSize, local, serverSettings.V2)
+
+	options := makeSessionOptions(c.cfg.Protocol, c.cfg.Padding, c.cfg.RelayBufferSize, local, cached.V2)
 
 	lifetime := time.Duration(
 		protocol.DefaultMaxLifetimeSeconds,
 	) * time.Second
 
-	sess, err := newConfiguredSession(conn, codec, maxFrame, int(serverSettings.MaxStreams),
-		lifetime, int(serverSettings.ReuseLimit), options)
+	sess, err := newConfiguredSession(conn, codec, min(maxFrame, cached.V2.MaxFrameSize), int(cached.MaxStreams),
+		lifetime, int(cached.ReuseLimit), options)
 	if err != nil {
 		conn.Close()
 
@@ -1333,8 +1589,21 @@ func (c *Client) dialSession(
 		)
 	}
 
+	sess.settingsConfirm = make(chan struct{})
+	sess.onServerSettings = func(settings ServerSettings) {
+		c.recordNegotiation(settings)
+	}
+
 	attachSessionControllersWithScheme(sess, c.paddingScheme)
 	sess.launch()
+
+	go func() {
+		select {
+		case <-sess.settingsConfirm:
+		case <-sess.Done():
+			c.recordLegacyServer()
+		}
+	}()
 
 	return sess, nil
 }

@@ -8,10 +8,18 @@ import (
 )
 
 // V2Settings advertises the receiver's byte windows and hard frame ceiling.
-// Settings v1 decoders reject unknown JSON keys; the first client Settings
-// MUST contain only client_name/max_version. Server advertises V2 only after
-// seeing max_version >= 2. Client replies with a second Settings containing V2.
-// Both switch on the extension after the second Settings, never before.
+//
+// Negotiation history: v2 used a two-step exchange — the first
+// client Settings carried only client_name/max_version, the
+// server advertised V2 in its reply, and the client confirmed
+// with a second Settings containing V2; both sides switched on
+// the extension only after the second Settings. Since v3 the
+// client advertises V2 in the FIRST Settings (single-flight): a
+// v3 server takes the parameters from that frame and replies
+// with its own settings, which a pipelining client applies as a
+// correction. A pre-v3 server rejects V2 in the initial Settings,
+// which the client detects and falls back from to the two-step;
+// the two-step path is retained verbatim for that case.
 type V2Settings struct {
 	StreamWindow  int    `json:"stream_window"`
 	SessionWindow int    `json:"session_window"`
