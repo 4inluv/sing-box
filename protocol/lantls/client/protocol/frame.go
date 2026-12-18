@@ -53,10 +53,13 @@ func (f *Frame) Validate(maxPayload int) error {
 	// All commands defined in commands.go are valid on the wire,
 	// including CmdWaste and CmdUpdatePaddingScheme (the padding
 	// scheme is a core part of the design) and CmdWindowUpdate
-	// (defined on the wire; session-level credit accounting is
-	// out of scope for the pilot).
+	// (negotiated in Settings).
 
-	if f.Command.RequiresStreamID() {
+	if f.Command == CmdWindowUpdate {
+		if f.StreamID > MaxStreamID {
+			return ErrInvalidStreamID
+		}
+	} else if f.Command.RequiresStreamID() {
 		if f.StreamID == ControlStreamID ||
 			f.StreamID > MaxStreamID {
 			return ErrInvalidStreamID
@@ -69,6 +72,11 @@ func (f *Frame) Validate(maxPayload int) error {
 	}
 
 	switch f.Command {
+	case CmdWindowUpdate:
+		if _, err := ParseWindowUpdate(f); err != nil {
+			return err
+		}
+
 	case CmdSYN:
 
 		if len(f.Payload) == 0 {
@@ -157,7 +165,7 @@ func (f *Frame) IsControlFrame() bool {
 		return false
 	}
 
-	return f.Command.IsControl()
+	return f.Command.IsControl() || (f.Command == CmdWindowUpdate && f.StreamID == ControlStreamID)
 }
 
 // IsDataFrame reports whether the frame carries stream data.

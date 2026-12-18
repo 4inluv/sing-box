@@ -19,6 +19,9 @@ const DefaultFallbackAddress = "127.0.0.1:8443"
 
 // ServerConfig contains all server-side configuration.
 type ServerConfig struct {
+	DeploymentID     string         `json:"deployment_id,omitempty"`
+	RelayBufferSize  int            `json:"relay_buffer_size,omitempty"`
+	Padding          PaddingConfig  `json:"padding,omitempty"`
 	Listen           string         `json:"listen"`
 	TLS              TLSConfig      `json:"tls"`
 	MasterSecretFile string         `json:"master_secret_file"`
@@ -33,6 +36,10 @@ type ServerConfig struct {
 
 // ClientConfig contains all client-side configuration.
 type ClientConfig struct {
+	DeploymentID     string             `json:"deployment_id,omitempty"`
+	RelayBufferSize  int                `json:"relay_buffer_size,omitempty"`
+	Padding          PaddingConfig      `json:"padding,omitempty"`
+	Protocol         ProtocolConfig     `json:"protocol,omitempty"`
 	Server           string             `json:"server"`
 	TLS              TLSConfig          `json:"tls"`
 	Device           ClientDeviceConfig `json:"device"`
@@ -71,12 +78,17 @@ type ClientDeviceConfig struct {
 
 // ProtocolConfig contains protocol resource limits.
 type ProtocolConfig struct {
-	MinVersion           int `json:"min_version"`
-	MaxFrameSize         int `json:"max_frame_size"`
-	MaxStreamsPerSession int `json:"max_streams_per_session"`
-	MaxSessions          int `json:"max_sessions"`
-	MaxBufferPerStream   int `json:"max_buffer_per_stream"`
-	MaxBufferPerSession  int `json:"max_buffer_per_session"`
+	InitialStreamWindow   int `json:"initial_stream_window,omitempty"`
+	InitialSessionWindow  int `json:"initial_session_window,omitempty"`
+	DataFrameSize         int `json:"data_frame_size,omitempty"`
+	MultiStreamFrameSize  int `json:"multi_stream_frame_size,omitempty"`
+	SingleStreamFrameSize int `json:"single_stream_frame_size,omitempty"`
+	MinVersion            int `json:"min_version"`
+	MaxFrameSize          int `json:"max_frame_size"`
+	MaxStreamsPerSession  int `json:"max_streams_per_session"`
+	MaxSessions           int `json:"max_sessions"`
+	MaxBufferPerStream    int `json:"max_buffer_per_stream"`
+	MaxBufferPerSession   int `json:"max_buffer_per_session"`
 }
 
 // SessionConfig contains server-side session parameters.
@@ -307,6 +319,10 @@ func LoadServer(path string) (*ServerConfig, error) {
 		return nil, fmt.Errorf("resolve server paths: %w", err)
 	}
 
+	if err := cfg.ApplyV2Defaults(); err != nil {
+		return nil, err
+	}
+
 	if err := ValidateServer(&cfg); err != nil {
 		return nil, fmt.Errorf("invalid server configuration: %w", err)
 	}
@@ -330,6 +346,10 @@ func LoadClient(path string) (*ClientConfig, error) {
 
 	if err := resolveClientPaths(&cfg, baseDir); err != nil {
 		return nil, fmt.Errorf("resolve client paths: %w", err)
+	}
+
+	if err := cfg.ApplyV2Defaults(); err != nil {
+		return nil, err
 	}
 
 	if err := ValidateClient(&cfg); err != nil {
