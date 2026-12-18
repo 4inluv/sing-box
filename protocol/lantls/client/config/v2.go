@@ -6,9 +6,15 @@ import (
 )
 
 const (
-	DefaultRelayBufferSize       = 256 << 10
-	DefaultStreamWindow          = 256 << 10
-	DefaultSessionWindow         = 4 << 20
+	DefaultRelayBufferSize = 256 << 10
+	// Window defaults are sized for high-BDP paths: a single stream
+	// is credit-capped at window/RTT, so 256 KiB would throttle a
+	// 65 ms path to ~30 Mbps. 2 MiB per stream / 16 MiB per session
+	// keeps >100 Mbps reachable at trans-Pacific RTTs; the windows
+	// are credit caps, not preallocated buffers (actual buffering
+	// stays bounded by the max_buffer settings).
+	DefaultStreamWindow          = 2 << 20
+	DefaultSessionWindow         = 16 << 20
 	DefaultDataFrameSize         = 16 << 10
 	DefaultMultiStreamFrameSize  = 8 << 10
 	DefaultSingleStreamFrameSize = 64 << 10
@@ -39,7 +45,7 @@ func applyV2Defaults(deployment string, relay *int, p *ProtocolConfig, pad *Padd
 	defaultInt(&p.MaxFrameSize, 1<<20)
 	defaultInt(&p.MaxStreamsPerSession, 64)
 	defaultInt(&p.MaxSessions, 128)
-	defaultInt(&p.MaxBufferPerStream, 1<<20)
+	defaultInt(&p.MaxBufferPerStream, 2<<20)
 	defaultInt(&p.MaxBufferPerSession, 16<<20)
 	if p.InitialStreamWindow == 0 {
 		p.InitialStreamWindow = min(DefaultStreamWindow, p.MaxBufferPerStream)
