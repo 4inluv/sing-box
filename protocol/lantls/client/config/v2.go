@@ -13,8 +13,8 @@ const (
 	// keeps >100 Mbps reachable at trans-Pacific RTTs; the windows
 	// are credit caps, not preallocated buffers (actual buffering
 	// stays bounded by the max_buffer settings).
-	DefaultStreamWindow          = 2 << 20
-	DefaultSessionWindow         = 16 << 20
+	DefaultStreamWindow          = 8 << 20
+	DefaultSessionWindow         = 64 << 20
 	DefaultDataFrameSize         = 16 << 10
 	DefaultMultiStreamFrameSize  = 8 << 10
 	DefaultSingleStreamFrameSize = 64 << 10
