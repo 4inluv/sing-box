@@ -35,8 +35,17 @@ type LanTLSOutboundOptions struct {
 	// padding scheme (v0.4 syntax, e.g.
 	// "stop=8,0=1200-1400,1=800-1200,...").
 	PaddingScheme string `json:"padding_scheme,omitempty"`
+	// DeploymentID selects the deployment's wire-format domain
+	// (v2). Empty or "jp" keeps the legacy JP derivation; other
+	// values ("sg", "us", ...) derive a separate wire format from
+	// the same master secret and cannot interwork with JP.
+	DeploymentID string `json:"deployment_id,omitempty"`
+	// PaddingMode selects the v2 padding mode: "sustained"
+	// (bucket-shaped frames + idle chaff, negotiated) or
+	// "prefix" (v1 behaviour). Empty selects "sustained".
+	PaddingMode string `json:"padding_mode,omitempty"`
 	// Session pool sizing. Zero values select the protocol
-	// defaults (min 2, max 3, 64 streams per session).
+	// defaults (min 2, max 4, 64 streams per session).
 	MinSessions          int `json:"min_sessions,omitempty"`
 	MaxSessions          int `json:"max_sessions,omitempty"`
 	MaxStreamsPerSession int `json:"max_streams_per_session,omitempty"`

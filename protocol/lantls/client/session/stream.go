@@ -1,6 +1,8 @@
 package session
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -26,8 +28,7 @@ var (
 )
 
 const (
-	defaultStreamQueueSize = 32
-	defaultWriteQueueSize  = 256
+	defaultWriteQueueSize = 256
 )
 
 // IncomingStreamHandler handles an incoming logical TCP stream.
@@ -61,7 +62,10 @@ type Session struct {
 
 	done chan struct{}
 
-	outgoing chan *protocol.Frame
+	queue   *fairQueue
+	flow    *flowState
+	options sessionOptions
+	retired map[uint32]struct{}
 
 	mu sync.Mutex
 
@@ -85,7 +89,8 @@ type Session struct {
 
 	createdAt time.Time
 
-	lastActivity atomic.Int64
+	lastActivity     atomic.Int64
+	lastRealActivity atomic.Int64
 
 	closeOnce sync.Once
 	closeErr  error
@@ -101,21 +106,24 @@ type Stream struct {
 	id      uint32
 	session *Session
 
-	recv chan []byte
+	recv       bytes.Buffer
+	recvNotify chan struct{}
+	ready      chan struct{}
+	readyOnce  sync.Once
+	// These counters are protected by session.flow.mu.
+	sendLeft, recvLeft, recvConsumed int
 
 	done      chan struct{}
 	remoteEOF chan struct{}
 
 	mu sync.Mutex
 
-	pending []byte
-
 	localClosed  bool
 	remoteClosed bool
 
 	resetErr error
 
-	writeMu sync.Mutex
+	writeGate chan struct{}
 
 	closeOnce sync.Once
 	abortOnce sync.Once
@@ -165,6 +173,16 @@ func newSession(
 	maxLifetime time.Duration,
 	reuseLimit int,
 ) (*Session, error) {
+	session, err := newConfiguredSession(conn, codec, maxFrameSize, maxStreams, maxLifetime, reuseLimit, defaultSessionOptions(maxFrameSize))
+	if err != nil {
+		return nil, err
+	}
+	session.launch()
+	return session, nil
+}
+
+func newConfiguredSession(conn net.Conn, codec *protocol.CommandCodec, maxFrameSize, maxStreams int,
+	maxLifetime time.Duration, reuseLimit int, options sessionOptions) (*Session, error) {
 	if conn == nil {
 		return nil, errors.New("session connection cannot be nil")
 	}
@@ -208,10 +226,10 @@ func newSession(
 
 		done: make(chan struct{}),
 
-		outgoing: make(
-			chan *protocol.Frame,
-			defaultWriteQueueSize,
-		),
+		queue:   newFairQueue(maxStreams),
+		flow:    newFlowState(options),
+		options: options,
+		retired: make(map[uint32]struct{}),
 
 		streams: make(map[uint32]*Stream),
 		pending: make(map[uint32]chan synResult),
@@ -222,15 +240,17 @@ func newSession(
 	}
 
 	s.lastActivity.Store(now.UnixNano())
+	s.lastRealActivity.Store(now.UnixNano())
+	return s, nil
+}
 
+// Launch only after the negotiated options, handlers and controllers have been
+// installed; fast peers may send SYN as soon as Settings negotiation completes.
+func (s *Session) launch() {
 	s.wg.Add(2)
-
 	go s.readLoop()
 	go s.writeLoop()
-
 	go s.expiryLoop()
-
-	return s, nil
 }
 
 // SetIncomingStreamHandler installs the handler for remote SYN frames.
@@ -382,96 +402,103 @@ func (s *Session) Done() <-chan struct{} {
 }
 
 // sendFrame queues a frame for serialized transmission.
-func (s *Session) sendFrame(
-	ctx context.Context,
-	frame *protocol.Frame,
-) error {
+func (s *Session) sendFrame(ctx context.Context, frame *protocol.Frame) error {
 	if s == nil {
 		return ErrSessionClosed
 	}
-
 	if ctx == nil {
 		return errors.New("frame context cannot be nil")
 	}
-
 	if frame == nil {
 		return protocol.ErrInvalidFrame
 	}
-
 	if err := frame.Validate(s.maxFrameSize); err != nil {
 		return err
 	}
-
-	select {
-	case <-s.done:
-		return ErrSessionClosed
-
-	case <-ctx.Done():
-		return ctx.Err()
-
-	case s.outgoing <- frame:
-		return nil
-	}
+	return s.queue.enqueue(ctx, s.done, nil, frame)
 }
 
 // writeLoop is the only goroutine allowed to write protocol frames
 // to the underlying connection.
 func (s *Session) writeLoop() {
-
 	defer s.wg.Done()
-
+	writer := bufio.NewWriterSize(s.conn, s.options.relayBuffer)
+	var timer *time.Timer
+	var tick <-chan time.Time
+	if s.options.sustained != nil {
+		timer = time.NewTimer(jitteredIdle(s.options.idleMin, s.options.idleMax))
+		tick = timer.C
+		defer timer.Stop()
+	}
+	write := func(frame *protocol.Frame) error {
+		return s.codec.WriteFrame(writer, frame, s.maxFrameSize)
+	}
+	flush := func() bool {
+		if err := writer.Flush(); err != nil {
+			s.fail(fmt.Errorf("flush session frames: %w", err))
+			return false
+		}
+		return true
+	}
+	writeWaste := func(frames []*protocol.Frame) bool {
+		for _, f := range frames {
+			if err := write(f); err != nil {
+				s.fail(fmt.Errorf("write padding: %w", err))
+				return false
+			}
+		}
+		return true
+	}
 	for {
-		select {
-		case <-s.done:
+		if stopped(s.done) {
 			return
-
-		case frame := <-s.outgoing:
-			if frame == nil {
+		}
+		frame, wake := s.queue.pop()
+		if frame == nil {
+			select {
+			case <-s.done:
+				return
+			case <-wake:
+				continue
+			case <-tick:
+				if !s.queue.hasPending() && time.Since(time.Unix(0, s.lastRealActivity.Load())) >= s.options.idleMin {
+					if !writeWaste(s.options.sustained.chaff(s.options.chaffSize, s.maxFrameSize)) || !flush() {
+						return
+					}
+				}
+				timer.Reset(jitteredIdle(s.options.idleMin, s.options.idleMax))
 				continue
 			}
-
-			if err := s.codec.WriteFrame(
-				s.conn,
-				frame,
-				s.maxFrameSize,
-			); err != nil {
-				s.fail(fmt.Errorf(
-					"write session frame: %w",
-					err,
-				))
-
-				return
-			}
-
-			if ps := s.padding.Load(); ps != nil {
-				if wireSize, werr := FrameWireSize(
-					frame.StreamID,
-					len(frame.Payload),
-				); werr == nil {
-					if waste, _, _, perr := ps.PadApplicationPacket(
-						wireSize,
-						s.maxFrameSize,
-					); perr == nil {
-						for _, wf := range waste {
-							if werr := s.codec.WriteFrame(
-								s.conn,
-								wf,
-								s.maxFrameSize,
-							); werr != nil {
-								s.fail(fmt.Errorf(
-									"write padding frame: %w",
-									werr,
-								))
-
-								return
-							}
-						}
+		}
+		if err := write(frame); err != nil {
+			s.fail(fmt.Errorf("write session frame: %w", err))
+			return
+		}
+		if frame.IsDataFrame() {
+			s.lastRealActivity.Store(time.Now().UnixNano())
+		}
+		if pad := s.options.sustained; pad != nil {
+			if frame.IsDataFrame() {
+				pad.credit(len(frame.Payload))
+				if size, err := FrameWireSize(frame.StreamID, len(frame.Payload)); err == nil {
+					if !writeWaste(pad.pad(size, s.maxFrameSize)) {
+						return
 					}
 				}
 			}
-
-			s.lastActivity.Store(time.Now().UnixNano())
+		} else if ps := s.padding.Load(); ps != nil {
+			if size, err := FrameWireSize(frame.StreamID, len(frame.Payload)); err == nil {
+				if waste, _, _, err := ps.PadApplicationPacket(size, min(s.maxFrameSize, MaxPaddingSize)); err == nil {
+					if !writeWaste(waste) {
+						return
+					}
+				}
+			}
 		}
+		if !flush() {
+			return
+		}
+		s.lastActivity.Store(time.Now().UnixNano())
 	}
 }
 
@@ -479,10 +506,11 @@ func (s *Session) writeLoop() {
 // to their corresponding logical streams.
 func (s *Session) readLoop() {
 	defer s.wg.Done()
+	reader := bufio.NewReaderSize(s.conn, s.options.relayBuffer)
 
 	for {
 		frame, err := s.codec.ReadFrame(
-			s.conn,
+			reader,
 			s.maxFrameSize,
 		)
 
@@ -500,6 +528,9 @@ func (s *Session) readLoop() {
 		}
 
 		s.lastActivity.Store(time.Now().UnixNano())
+		if frame.IsDataFrame() {
+			s.lastRealActivity.Store(time.Now().UnixNano())
+		}
 
 		if err := s.handleFrame(frame); err != nil {
 			s.fail(fmt.Errorf(
@@ -544,6 +575,9 @@ func (s *Session) handleFrame(
 
 	case protocol.CmdPSH:
 		return s.handlePSH(frame)
+
+	case protocol.CmdWindowUpdate:
+		return s.applyWindowUpdate(frame)
 
 	case protocol.CmdFIN:
 		return s.handleFIN(frame)
@@ -691,12 +725,11 @@ func (s *Session) OpenStream(
 
 		}
 
+		stream.markReady()
 		return stream, nil
 
 	case <-ctx.Done():
-		s.removeStream(streamID)
-		stream.abort(ctx.Err())
-
+		_ = stream.Close()
 		return nil, ctx.Err()
 
 	case <-s.done:
@@ -708,23 +741,46 @@ func (s *Session) OpenStream(
 }
 
 // newStream creates a logical stream with bounded receive buffering.
-func newStream(
-	session *Session,
-	id uint32,
-) *Stream {
-	return &Stream{
-		id:      id,
-		session: session,
+func newStream(session *Session, id uint32) *Stream {
+	st := &Stream{id: id, session: session, recvNotify: make(chan struct{}), ready: make(chan struct{}),
+		done: make(chan struct{}), remoteEOF: make(chan struct{}), writeGate: make(chan struct{}, 1)}
+	st.writeGate <- struct{}{}
+	if session.flow.enabled {
+		st.sendLeft = session.options.peer.StreamWindow
+		st.recvLeft = session.options.local.StreamWindow
+	}
+	return st
+}
 
-		recv: make(
-			chan []byte,
-			defaultStreamQueueSize,
-		),
+func (st *Stream) markReady() { st.readyOnce.Do(func() { close(st.ready) }) }
 
-		done:      make(chan struct{}),
-		remoteEOF: make(chan struct{}),
+func (st *Stream) waitReady(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-st.done:
+		return ErrStreamClosed
+	case <-st.session.done:
+		return ErrSessionClosed
+	case <-st.ready:
+		return nil
 	}
 }
+
+func (st *Stream) lockWrite(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-st.done:
+		return ErrStreamClosed
+	case <-st.session.done:
+		return ErrSessionClosed
+	case <-st.writeGate:
+		return nil
+	}
+}
+
+func (st *Stream) unlockWrite() { st.writeGate <- struct{}{} }
 
 // handleIncomingSYN processes a remotely initiated stream.
 func (s *Session) handleIncomingSYN(
@@ -742,7 +798,9 @@ func (s *Session) handleIncomingSYN(
 		return ErrSessionClosed
 	}
 
-	if _, exists := s.streams[frame.StreamID]; exists {
+	_, exists := s.streams[frame.StreamID]
+	_, retired := s.retired[frame.StreamID]
+	if exists || retired {
 		s.mu.Unlock()
 
 		return fmt.Errorf(
@@ -800,6 +858,10 @@ func (s *Session) handleIncomingSYN(
 			destination,
 		)
 
+		if stopped(stream.done) {
+			return
+		}
+
 		status := protocol.SYNACKStatusOK
 
 		if err != nil {
@@ -829,6 +891,8 @@ func (s *Session) handleIncomingSYN(
 		if err != nil {
 			stream.abort(err)
 			s.removeStream(frame.StreamID)
+		} else {
+			stream.markReady()
 		}
 	}()
 
@@ -850,8 +914,11 @@ func (s *Session) handleSYNACK(
 	responseCh, exists := s.pending[frame.StreamID]
 
 	if !exists {
+		_, retired := s.retired[frame.StreamID]
 		s.mu.Unlock()
-
+		if retired {
+			return nil
+		}
 		return fmt.Errorf(
 			"unexpected SYNACK for stream %d",
 			frame.StreamID,
@@ -870,21 +937,17 @@ func (s *Session) handleSYNACK(
 }
 
 // handlePSH delivers data to the corresponding logical stream.
-func (s *Session) handlePSH(
-	frame *protocol.Frame,
-) error {
+func (s *Session) handlePSH(frame *protocol.Frame) error {
 	s.mu.Lock()
 	stream := s.streams[frame.StreamID]
-
+	_, retired := s.retired[frame.StreamID]
 	s.mu.Unlock()
-
 	if stream == nil {
-		return fmt.Errorf(
-			"PSH references unknown stream %d",
-			frame.StreamID,
-		)
+		if retired {
+			return s.discardLatePSH(len(frame.Payload))
+		}
+		return fmt.Errorf("PSH references unknown stream %d", frame.StreamID)
 	}
-
 	return stream.deliver(frame.Payload)
 }
 
@@ -894,9 +957,13 @@ func (s *Session) handleFIN(
 ) error {
 	s.mu.Lock()
 	stream := s.streams[frame.StreamID]
+	_, retired := s.retired[frame.StreamID]
 	s.mu.Unlock()
 
 	if stream == nil {
+		if retired {
+			return nil
+		}
 		return fmt.Errorf(
 			"FIN references unknown stream %d",
 			frame.StreamID,
@@ -919,9 +986,13 @@ func (s *Session) handleRST(
 ) error {
 	s.mu.Lock()
 	stream := s.streams[frame.StreamID]
+	_, retired := s.retired[frame.StreamID]
 	s.mu.Unlock()
 
 	if stream == nil {
+		if retired || s.flow.enabled {
+			return nil
+		}
 		return fmt.Errorf(
 			"RST references unknown stream %d",
 			frame.StreamID,
@@ -943,6 +1014,9 @@ func (s *Session) removeStream(id uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if _, exists := s.streams[id]; exists {
+		s.retired[id] = struct{}{}
+	}
 	delete(s.streams, id)
 	delete(s.pending, id)
 }
@@ -1016,6 +1090,7 @@ func (s *Session) shutdown() {
 		s.cancel()
 
 		close(s.done)
+		s.queue.release()
 
 		s.closeErr = s.conn.Close()
 	})
@@ -1041,62 +1116,43 @@ func (s *Session) Close() error {
 // Read implements io.Reader.
 func (st *Stream) Read(p []byte) (int, error) {
 	if st == nil {
-
 		return 0, ErrStreamClosed
 	}
-
 	if len(p) == 0 {
 		return 0, nil
 	}
-
 	for {
 		st.mu.Lock()
-
-		if len(st.pending) > 0 {
-			n := copy(p, st.pending)
-			st.pending = st.pending[n:]
-
-			st.mu.Unlock()
-
-			return n, nil
-		}
-
 		if st.resetErr != nil {
 			err := st.resetErr
 			st.mu.Unlock()
-
 			return 0, err
 		}
-
+		if st.recv.Len() > 0 {
+			n, _ := st.recv.Read(p)
+			empty := st.recv.Len() == 0
+			if empty {
+				st.recv = bytes.Buffer{}
+			}
+			terminal := empty && st.remoteClosed
+			st.session.consumeLocked(st, n, terminal)
+			remove := terminal && st.localClosed
+			st.mu.Unlock()
+			if remove {
+				st.session.removeStream(st.id)
+			}
+			return n, nil
+		}
 		if st.remoteClosed {
 			st.mu.Unlock()
 			return 0, io.EOF
 		}
-
+		notify := st.recvNotify
 		st.mu.Unlock()
-
 		select {
-		case data := <-st.recv:
-			st.mu.Lock()
-			st.pending = data
-
-			st.mu.Unlock()
-
+		case <-notify:
 		case <-st.remoteEOF:
-			// Prioritize already-buffered data before EOF.
-			continue
-
 		case <-st.done:
-			st.mu.Lock()
-			err := st.resetErr
-			st.mu.Unlock()
-
-			if err != nil {
-				return 0, err
-			}
-
-			return 0, io.EOF
-
 		case <-st.session.done:
 			return 0, ErrSessionClosed
 		}
@@ -1111,77 +1167,54 @@ func (st *Stream) Write(p []byte) (int, error) {
 	if st == nil {
 		return 0, ErrStreamClosed
 	}
+	return st.WriteContext(st.session.ctx, p)
+}
 
+// WriteContext allows a caller to cancel a write blocked on stream/session
+// credit or queue capacity. Ordinary Write retains the existing io.Writer API.
+func (st *Stream) WriteContext(ctx context.Context, p []byte) (int, error) {
+	if st == nil {
+		return 0, ErrStreamClosed
+	}
+	if ctx == nil {
+		return 0, errors.New("nil write context")
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-
-	st.writeMu.Lock()
-
-	defer st.writeMu.Unlock()
-
-	st.mu.Lock()
-
-	if st.localClosed {
-		st.mu.Unlock()
-		return 0, ErrStreamAlreadyClosed
-	}
-
-	if st.resetErr != nil {
-		err := st.resetErr
-		st.mu.Unlock()
-
+	if err := st.waitReady(ctx); err != nil {
 		return 0, err
 	}
-
+	if err := st.lockWrite(ctx); err != nil {
+		return 0, err
+	}
+	defer st.unlockWrite()
+	st.mu.Lock()
+	closed, reset := st.localClosed, st.resetErr
 	st.mu.Unlock()
-
+	if reset != nil {
+		return 0, reset
+	}
+	if closed {
+		return 0, ErrStreamAlreadyClosed
+	}
 	written := 0
-
 	for written < len(p) {
-		select {
-		case <-st.done:
-			if written > 0 {
-				return written, nil
-			}
-
-			return 0, ErrStreamClosed
-
-		case <-st.session.done:
-			if written > 0 {
-				return written, nil
-			}
-
-			return 0, ErrSessionClosed
-
-		default:
-
-		}
-
-		end := written + st.session.maxFrameSize
-
-		if end > len(p) {
-			end = len(p)
-		}
-
-		frame, err := protocol.NewPSH(
-			st.id,
-			p[written:end],
-		)
+		want := min(len(p)-written, st.session.dataFrameLimit())
+		n, err := st.session.reserve(ctx, st, want)
 		if err != nil {
 			return written, err
 		}
-
-		if err := st.session.sendFrame(
-			st.session.ctx,
-			frame,
-		); err != nil {
+		frame, err := protocol.NewPSH(st.id, p[written:written+n])
+		if err == nil {
+			err = st.session.queue.enqueue(ctx, st.session.done, st.done, frame)
+		}
+		if err != nil {
+			st.session.refund(st, n)
 			return written, err
 		}
-
-		written = end
+		written += n
 	}
-
 	return written, nil
 }
 
@@ -1193,48 +1226,37 @@ func (st *Stream) CloseWrite() error {
 	if st == nil {
 		return ErrStreamClosed
 	}
-
-	st.writeMu.Lock()
-	defer st.writeMu.Unlock()
-
-	st.mu.Lock()
-
-	if st.localClosed {
-		st.mu.Unlock()
-		return nil
+	if err := st.waitReady(st.session.ctx); err != nil {
+		return err
 	}
-
+	if err := st.lockWrite(st.session.ctx); err != nil {
+		return err
+	}
+	defer st.unlockWrite()
+	st.mu.Lock()
 	if st.resetErr != nil {
 		err := st.resetErr
 		st.mu.Unlock()
 		return err
 	}
-
+	if st.localClosed {
+		st.mu.Unlock()
+		return nil
+	}
 	st.localClosed = true
-
-	remoteClosed := st.remoteClosed
-
 	st.mu.Unlock()
-
 	frame, err := protocol.NewFIN(st.id)
+	if err == nil {
+		err = st.session.sendFrame(st.session.ctx, frame)
+	}
 	if err != nil {
-		return err
-	}
-
-	if err := st.session.sendFrame(
-		st.session.ctx,
-		frame,
-	); err != nil {
-		st.session.removeStream(st.id)
 		st.abort(err)
-
+		st.session.removeStream(st.id)
 		return err
 	}
-
-	if remoteClosed {
+	if st.isFullyClosed() {
 		st.session.removeStream(st.id)
 	}
-
 	return nil
 }
 
@@ -1246,37 +1268,31 @@ func (st *Stream) Close() error {
 	if st == nil {
 		return nil
 	}
-
 	var sendErr error
-
 	st.closeOnce.Do(func() {
 		st.mu.Lock()
-
 		alreadyReset := st.resetErr != nil
-
-		st.localClosed = true
-		st.remoteClosed = true
-
+		graceful := st.localClosed && st.remoteClosed
 		st.mu.Unlock()
-
-		if !alreadyReset {
-			frame, err := protocol.NewRST(st.id)
-			if err == nil {
-				sendErr = st.session.sendFrame(
-					st.session.ctx,
-					frame,
-				)
-			} else {
-
+		// Abort first to wake a writer blocked on credit or queue capacity.
+		st.abort(ErrStreamClosed)
+		if !alreadyReset && !graceful {
+			// Serialize RST behind already-queued data and never wait for
+			// credit. The current writer observes st.done and releases gate.
+			select {
+			case <-st.session.done:
+				sendErr = ErrSessionClosed
+			case <-st.writeGate:
+				frame, err := protocol.NewRST(st.id)
+				if err == nil {
+					err = st.session.sendFrame(st.session.ctx, frame)
+				}
 				sendErr = err
+				st.unlockWrite()
 			}
 		}
-
-		st.abort(ErrStreamClosed)
-
 		st.session.removeStream(st.id)
 	})
-
 	return sendErr
 }
 
@@ -1285,32 +1301,60 @@ func (st *Stream) deliver(data []byte) error {
 	if st == nil {
 		return ErrStreamClosed
 	}
-
-	if len(data) == 0 {
+	n := len(data)
+	if n == 0 {
 		return nil
 	}
-
-	copyData := make([]byte, len(data))
-	copy(copyData, data)
-
-	st.mu.Lock()
-
-	if st.remoteClosed || st.resetErr != nil {
+	s := st.session
+	f := s.flow
+	if n > s.options.streamBuffer || n > s.options.sessionBuffer {
+		return fmt.Errorf("PSH exceeds receive buffer limit")
+	}
+	for {
+		st.mu.Lock()
+		if st.resetErr != nil {
+			st.mu.Unlock()
+			return s.discardLatePSH(n)
+		}
+		if st.remoteClosed {
+			st.mu.Unlock()
+			return fmt.Errorf("PSH after FIN")
+		}
+		f.mu.Lock()
+		if f.enabled && (n > st.recvLeft || n > f.recvLeft) {
+			f.mu.Unlock()
+			st.mu.Unlock()
+			return fmt.Errorf("peer exceeded receive credit")
+		}
+		if st.recv.Len()+n <= s.options.streamBuffer && f.buffered+n <= s.options.sessionBuffer {
+			if f.enabled {
+				st.recvLeft -= n
+				f.recvLeft -= n
+			}
+			f.buffered += n
+			f.mu.Unlock()
+			_, err := st.recv.Write(data)
+			close(st.recvNotify)
+			st.recvNotify = make(chan struct{})
+			st.mu.Unlock()
+			return err
+		}
+		if f.enabled {
+			f.mu.Unlock()
+			st.mu.Unlock()
+			return fmt.Errorf("receive buffer exhausted despite negotiated credit")
+		}
+		// Legacy has no window updates: retain blocking backpressure,
+		// enforcing the actual byte limits rather than a frame count.
+		wait := f.changed
+		f.mu.Unlock()
 		st.mu.Unlock()
-		return ErrStreamClosed
-	}
-
-	st.mu.Unlock()
-
-	select {
-	case st.recv <- copyData:
-		return nil
-
-	case <-st.done:
-		return ErrStreamClosed
-
-	case <-st.session.done:
-		return ErrSessionClosed
+		select {
+		case <-wait:
+		case <-st.done:
+		case <-s.done:
+			return ErrSessionClosed
+		}
 	}
 }
 
@@ -1323,6 +1367,9 @@ func (st *Stream) markRemoteEOF() {
 	st.eofOnce.Do(func() {
 		st.mu.Lock()
 		st.remoteClosed = true
+		if st.recv.Len() == 0 {
+			st.session.consumeLocked(st, 0, true)
+		}
 		st.mu.Unlock()
 
 		close(st.remoteEOF)
@@ -1343,10 +1390,11 @@ func (st *Stream) abort(err error) {
 		st.mu.Lock()
 
 		st.resetErr = err
-
 		st.localClosed = true
 		st.remoteClosed = true
-
+		n := st.recv.Len()
+		st.recv = bytes.Buffer{}
+		st.session.consumeLocked(st, n, true)
 		st.mu.Unlock()
 
 		st.eofOnce.Do(func() {
@@ -1366,7 +1414,7 @@ func (st *Stream) isFullyClosed() bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	return st.localClosed && st.remoteClosed
+	return st.localClosed && st.remoteClosed && st.recv.Len() == 0
 }
 
 // ID returns the logical stream ID.

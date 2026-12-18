@@ -25,7 +25,7 @@ const (
 	MaxSettingsPayload  = 4096
 
 	MinimumProtocolVersion byte = 1
-	CurrentProtocolVersion byte = 1
+	CurrentProtocolVersion byte = 2
 )
 
 var (
@@ -57,6 +57,8 @@ type ClientSettings struct {
 	ClientName string `json:"client_name"`
 
 	MaxVersion byte `json:"max_version"`
+
+	V2 *V2Settings `json:"v2,omitempty"`
 }
 
 // ServerSettings represents negotiated server-side session limits.
@@ -68,6 +70,8 @@ type ServerSettings struct {
 	MaxStreams uint32 `json:"max_streams"`
 
 	ReuseLimit uint32 `json:"reuse_limit"`
+
+	V2 *V2Settings `json:"v2,omitempty"`
 }
 
 // DefaultServerSettings returns the protocol defaults.
@@ -81,6 +85,14 @@ func DefaultServerSettings() ServerSettings {
 
 // Validate validates client settings.
 func (s ClientSettings) Validate() error {
+	if s.V2 != nil {
+		if s.MaxVersion < 2 {
+			return ErrInvalidClientSettings
+		}
+		if err := s.V2.Validate(); err != nil {
+			return err
+		}
+	}
 	if len(s.ClientName) == 0 ||
 		len(s.ClientName) > MaxClientNameLength {
 		return fmt.Errorf(
@@ -117,6 +129,11 @@ func (s ClientSettings) Validate() error {
 
 // Validate validates server settings.
 func (s ServerSettings) Validate() error {
+	if s.V2 != nil {
+		if err := s.V2.Validate(); err != nil {
+			return err
+		}
+	}
 	if s.IdleTimeoutSeconds == 0 ||
 		s.IdleTimeoutSeconds > MaxIdleTimeoutSeconds {
 		return fmt.Errorf(
@@ -398,5 +415,8 @@ func NegotiateServerSettings(
 		return ServerSettings{}, err
 	}
 
+	if client.MaxVersion < 2 {
+		configured.V2 = nil
+	}
 	return configured, nil
 }

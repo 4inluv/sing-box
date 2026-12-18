@@ -92,6 +92,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 
 	clientConfig := &lanconfig.ClientConfig{
+		DeploymentID: options.DeploymentID,
+		Padding: lanconfig.PaddingConfig{
+			Mode: options.PaddingMode,
+		},
 		Server: outbound.server.String(),
 		TLS: lanconfig.TLSConfig{
 			Enabled:    true,

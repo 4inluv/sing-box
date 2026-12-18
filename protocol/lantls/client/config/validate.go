@@ -177,9 +177,9 @@ func validateProtocol(cfg ProtocolConfig) error {
 		)
 	}
 
-	if cfg.MinVersion > 255 {
+	if cfg.MinVersion > 2 {
 		return fmt.Errorf(
-			"protocol.min_version exceeds supported range",
+			"protocol.min_version exceeds supported range (1-2)",
 		)
 	}
 
@@ -311,6 +311,12 @@ func ValidateServer(cfg *ServerConfig) error {
 		return fmt.Errorf("server configuration cannot be nil")
 	}
 
+	copyCfg := *cfg
+	cfg = &copyCfg
+	if err := cfg.ApplyV2Defaults(); err != nil {
+		return err
+	}
+
 	if cfg.Fallback.Enabled {
 		address := cfg.Fallback.Address
 		if address == "" {
@@ -425,6 +431,12 @@ func ValidateServer(cfg *ServerConfig) error {
 func ValidateClient(cfg *ClientConfig) error {
 	if cfg == nil {
 		return fmt.Errorf("client configuration cannot be nil")
+	}
+
+	copyCfg := *cfg
+	cfg = &copyCfg
+	if err := cfg.ApplyV2Defaults(); err != nil {
+		return err
 	}
 
 	if err := validateAddress("server", cfg.Server); err != nil {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"strings"
 
 	"github.com/sagernet/sing-box/protocol/lantls/client/cryptox"
 )
@@ -19,6 +20,24 @@ const (
 	commandMapHKDFInfo = "lantls-cmd-map"
 	commandMapHKDFSalt = "lantls-wire-v1"
 )
+
+// DeploymentWireSecret domain-separates the existing wire derivations.
+// The empty ID and "jp" return a copy of the original master secret, so the
+// deployed JP magic, command permutation and signed auth block stay identical.
+// Other deployments use a length-unambiguous HKDF context; the effective
+// secret is fed into the existing magic and command-map derivations.
+func DeploymentWireSecret(masterSecret []byte, deploymentID string) ([]byte, error) {
+	if len(masterSecret) != cryptox.MasterSecretSize {
+		return nil, cryptox.ErrInvalidMasterSecret
+	}
+	if deploymentID == "" || deploymentID == "jp" {
+		return append([]byte(nil), masterSecret...), nil
+	}
+	if len(deploymentID) > 64 || strings.ContainsAny(deploymentID, "\x00\r\n") {
+		return nil, errors.New("invalid deployment ID")
+	}
+	return cryptox.DeriveKey(masterSecret, []byte("lantls-deployment-v2"), []byte("lantls-wire-deployment\x00"+deploymentID), cryptox.MasterSecretSize)
+}
 
 // CommandCodec maps logical protocol commands to the wire bytes
 // used by one deployment.
