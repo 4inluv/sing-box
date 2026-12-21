@@ -1234,12 +1234,29 @@ func (c *Client) recordNegotiation(settings ServerSettings) {
 
 // recordLegacyServer remembers that the server rejected (or
 // could not complete) single-flight Settings negotiation, so
-// subsequent dials use the legacy two-step directly.
+// subsequent dials use the legacy two-step directly. It may only
+// be called on evidence gathered by the synchronous negotiation
+// path, which waits for the server's reply: a failure during
+// that Settings exchange is how a pre-v3 server manifests.
 func (c *Client) recordLegacyServer() {
 	c.negoMu.Lock()
 	defer c.negoMu.Unlock()
 
 	c.negoLegacy = true
+}
+
+// invalidateNegotiationCache drops the cached authoritative
+// settings without marking the server legacy. It is used when
+// an optimistic session ends before the server's correction
+// frame is applied: that proves nothing about the server (a
+// short-lived client may simply close first), so the next dial
+// falls back to the synchronous single-flight negotiation, which
+// can authoritatively tell a current server from a legacy one.
+func (c *Client) invalidateNegotiationCache() {
+	c.negoMu.Lock()
+	defer c.negoMu.Unlock()
+
+	c.negoCache = nil
 }
 
 // dialSession performs the complete client-side connection
@@ -1527,9 +1544,12 @@ func (c *Client) dialSessionSync(
 // are applied by the session's correction path (see
 // Session.applyServerSettings) before any SYNACK is processed.
 //
-// If the session dies before the correction arrives, the server
-// may predate single-flight negotiation; it is remembered as
-// legacy and later dials use the two-step.
+// If the session dies before the correction arrives, the cached
+// settings are dropped (see watchOptimisticSession): the next
+// dial then negotiates synchronously, which can authoritatively
+// detect a server that predates single-flight negotiation. The
+// early close alone is not evidence of that — a short-lived
+// client may simply close first (Fix B).
 func (c *Client) dialSessionOptimistic(
 	ctx context.Context,
 	codec *protocol.CommandCodec,
@@ -1597,13 +1617,34 @@ func (c *Client) dialSessionOptimistic(
 	attachSessionControllersWithScheme(sess, c.paddingScheme)
 	sess.launch()
 
-	go func() {
-		select {
-		case <-sess.settingsConfirm:
-		case <-sess.Done():
-			c.recordLegacyServer()
-		}
-	}()
+	go c.watchOptimisticSession(sess)
 
 	return sess, nil
+}
+
+// watchOptimisticSession observes an optimistic session until
+// the server's correction frame is applied or the session ends.
+//
+// If the session ends first, the cached settings are dropped so
+// the next dial negotiates synchronously. The server is NOT
+// marked legacy: an early close is not evidence that the server
+// rejected single-flight negotiation — a short-lived client (a
+// benchmark, a quick probe) may close before the correction is
+// processed even against a current server, and marking it
+// legacy sent the next dial through the two-step detour only
+// for that success to clear the mark again (fast/slow
+// alternation, Fix B). Only the synchronous path, which waits
+// for the server's reply, may record the legacy mark.
+func (c *Client) watchOptimisticSession(sess *Session) {
+	select {
+	case <-sess.settingsConfirm:
+	case <-sess.Done():
+		// The correction may have landed in the same instant
+		// the session ended; keep the fresh cache in that case.
+		select {
+		case <-sess.settingsConfirm:
+		default:
+			c.invalidateNegotiationCache()
+		}
+	}
 }
