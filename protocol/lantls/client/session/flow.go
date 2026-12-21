@@ -140,14 +140,14 @@ func (s *Session) consumeLocked(st *Stream, n int, force bool) {
 		f.recvConsumed += n
 		if st != nil {
 			st.recvConsumed += n
-			if st.recvConsumed >= max(1, s.options.local.StreamWindow/2) || force {
+			if st.recvConsumed >= max(1, s.options.local.StreamWindow/4) || force {
 				d := st.recvConsumed
 				st.recvConsumed = 0
 				st.recvLeft += d
 				s.queue.update(st.id, d)
 			}
 		}
-		if f.recvConsumed >= max(1, f.recvWindow/2) || force {
+		if f.recvConsumed >= max(1, f.recvWindow/4) || force {
 			d := f.recvConsumed
 			f.recvConsumed = 0
 			f.recvLeft += d

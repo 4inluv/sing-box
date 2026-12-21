@@ -45,8 +45,8 @@ func applyV2Defaults(deployment string, relay *int, p *ProtocolConfig, pad *Padd
 	defaultInt(&p.MaxFrameSize, 1<<20)
 	defaultInt(&p.MaxStreamsPerSession, 64)
 	defaultInt(&p.MaxSessions, 128)
-	defaultInt(&p.MaxBufferPerStream, 2<<20)
-	defaultInt(&p.MaxBufferPerSession, 16<<20)
+	defaultInt(&p.MaxBufferPerStream, 8<<20)
+	defaultInt(&p.MaxBufferPerSession, 64<<20)
 	if p.InitialStreamWindow == 0 {
 		p.InitialStreamWindow = min(DefaultStreamWindow, p.MaxBufferPerStream)
 	}
