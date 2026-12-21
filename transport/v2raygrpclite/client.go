@@ -63,7 +63,12 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newGunConn(stream), nil
+	return &gunClientConn{GunConn: newGunConn(stream), WriteCloser: stream}, nil
+}
+
+type gunClientConn struct {
+	*GunConn
+	N.WriteCloser
 }
 
 func (c *Client) MultiplexEnabled() bool {
